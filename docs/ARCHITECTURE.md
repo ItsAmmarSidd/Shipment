@@ -168,6 +168,12 @@ Matching prefers exact evidence, then prompts, then matching directories and exe
 - HTTP endpoints: `GET /api/health`, `POST /api/auth/local`, `POST /api/auth/pair`, `GET /api/ws`, and the static UI with SPA fallback. Everything else goes over the WebSocket (see `docs/API.md`).
 - The UI is embedded in the binary from `apps/web/dist`. In development `VERRE_WEB_DIR` serves it from disk, and the Vite dev server proxies `/api` to the core.
 
+## Feature flags
+
+- Unfinished user-visible work sits behind a development-only flag. The Rust list is `crates/verre-core/src/flags.rs` and its web mirror is `apps/web/src/lib/flags.ts`; flags are declared nowhere else and are never a setting.
+- A development build turns one on with `--features dev-flags` (on `verre-cli` or `verre-desktop`, for example `cargo build -p verre-desktop --features dev-flags`) plus `VERRE_DEV_FLAGS=<id>[,<id>]` at run time. The core reports the flags that are on in the `app.hello` reply (`devFlags`).
+- Release builds never enable the `dev-flags` feature, so the variable is ignored and `devFlags` is always empty. Each flag is deleted when its milestone ships.
+
 ## Verifiable cleanliness
 
 1. **Raw view.** `threads.raw` returns the wire log, including the command line and the names of environment overrides used to start the agent. Environment override values are masked.

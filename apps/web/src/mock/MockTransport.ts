@@ -633,6 +633,7 @@ export class MockTransport implements Transport {
       dataDir: `${HOME}\\.verre`,
       quickChatDirs: this.quickChatDirs(),
       remoteClient,
+      devFlags: [],
     }),
     "agents.list": () => ({ agents: this.agents }),
     "agents.refresh": () => {

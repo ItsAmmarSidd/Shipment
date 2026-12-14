@@ -9,6 +9,10 @@ description = "Verre desktop shell"
 [lib]
 name = "verre_desktop_lib"
 
+[features]
+default = []
+dev-flags = ["verre-core/dev-flags"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

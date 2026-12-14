@@ -101,6 +101,9 @@ jobs:
       - name: Rust tests
         run: cargo test --locked --workspace --all-features
 
+      - name: Feature flags stay off in release builds
+        run: cargo test --locked -p verre-core --test flags
+
       - name: Test production chat and HTTPS remote access in Edge
         if: runner.os == 'Windows'
         shell: bash
