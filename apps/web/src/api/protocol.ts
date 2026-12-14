@@ -67,9 +67,6 @@ import type { ThreadStartParams } from "./bindings/ThreadStartParams";
 import type { ThreadUpdateParams } from "./bindings/ThreadUpdateParams";
 import type { ThreadsListParams } from "./bindings/ThreadsListParams";
 import type { ThreadsListResult } from "./bindings/ThreadsListResult";
-import type { UpdateCheckResult } from "./bindings/UpdateCheckResult";
-import type { UpdateInstallParams } from "./bindings/UpdateInstallParams";
-import type { UpdateInstallResult } from "./bindings/UpdateInstallResult";
 import type { VoiceModelParams } from "./bindings/VoiceModelParams";
 import type { VoiceCleanupParams } from "./bindings/VoiceCleanupParams";
 import type { VoiceCleanupResult } from "./bindings/VoiceCleanupResult";
@@ -131,8 +128,6 @@ export interface Methods {
   "push.subscribe": [PushSubscribeParams, PushStatus];
   "push.unsubscribe": [Empty, PushStatus];
   "threads.turns": [ThreadIdParams, ThreadTurnsResult];
-  "app.checkUpdate": [Empty, UpdateCheckResult];
-  "app.installUpdate": [UpdateInstallParams, UpdateInstallResult];
   "settings.get": [Empty, Settings];
   "settings.update": [SettingsUpdateParams, Settings];
   "prefs.get": [Empty, Prefs];

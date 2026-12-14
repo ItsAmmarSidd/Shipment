@@ -1,7 +1,6 @@
 import {
   ArchiveIcon,
   ArchiveRestoreIcon,
-  ArrowUpCircleIcon,
   ChevronDownIcon,
   CircleAlertIcon,
   CodeIcon,
@@ -64,7 +63,6 @@ import {
   MenuTrigger,
   Tip,
 } from "../ui/overlay";
-import { Spinner } from "../ui/primitives";
 import { useHeaderChromeClass, useSidebarBrand, useWindowDragProps } from "../WindowChrome";
 import { VerreMark } from "../VerreMark";
 
@@ -1037,9 +1035,6 @@ export function SidebarContent() {
   const app = useStore((s) => s.app);
   const route = useStore((s) => s.route);
   const connection = useStore((s) => s.connection);
-  const updateCheck = useStore((s) => s.updateCheck);
-  const updateInstalling = useStore((s) => s.updateInstalling);
-  const remoteClient = useStore((s) => s.app?.remoteClient ?? false);
   const activeId = route.view === "thread" ? route.threadId : null;
   const openSummary = useStore((s) => (activeId ? s.open[activeId]?.summary : undefined));
   const activityDays = usePrefs((s) => s.sidebarActivityDays);
@@ -1516,19 +1511,6 @@ export function SidebarContent() {
             </Tip>
             <UsageOverviewButton />
           </div>
-          {!remoteClient && (updateInstalling || (updateCheck?.available && updateCheck.latestVersion)) ? (
-            <button
-              type="button"
-              onClick={() => actions.navigate({ view: "settings", section: "about" })}
-              title={updateInstalling ? t("update.sidebarUpdating") : t("update.sidebarPill", { version: `v${updateCheck!.latestVersion}` })}
-              className="inline-flex h-7 min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-full border border-sidebar-border/80 bg-sidebar-row-hover/80 px-2.5 text-xs font-medium text-sidebar-foreground transition-colors hover:bg-sidebar-row-active"
-            >
-              {updateInstalling ? <Spinner className="size-3 shrink-0" /> : <ArrowUpCircleIcon className="size-3.5 shrink-0 text-primary" />}
-              <span className="min-w-0 truncate">
-                {updateInstalling ? t("update.sidebarUpdating") : t("update.sidebarPill", { version: `v${updateCheck!.latestVersion}` })}
-              </span>
-            </button>
-          ) : null}
           {connection !== "open" ? (
             <Tip label={t("conn.lost")}>
               <span className="me-1 inline-flex items-center">

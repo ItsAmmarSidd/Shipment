@@ -75,8 +75,6 @@ Unknown fields must be ignored by both sides. Timestamps are milliseconds since 
 | `push.status` | `Empty` | `PushStatus` | Web Push for the calling device. `available` only for paired devices on an HTTPS connection; includes the host's application server key. |
 | `push.subscribe` | `PushSubscribeParams` | `PushStatus` | Stores this device's browser push subscription and the notification text in its language. Only endpoints of the Apple, Google, Mozilla and Microsoft push services are accepted. A new endpoint receives one confirmation message. |
 | `push.unsubscribe` | `Empty` | `PushStatus` | Removes this device's subscription. Revoking the device removes it too. |
-| `app.checkUpdate` | `Empty` | `UpdateCheckResult` | Checks for newer Verre desktop releases (signed Tauri manifest or GitHub Releases). |
-| `app.installUpdate` | `UpdateInstallParams` | `UpdateInstallResult` | Desktop local client only. Fails with `background_work` if sessions or background work are active unless `force` is `true`. Installs a signed desktop update with `update.progress` events and restarts, or opens the release page. |
 | `settings.get` | `Empty` | `Settings` | |
 | `settings.update` | `SettingsUpdateParams` | `Settings` | Desktop client only. |
 | `prefs.get` | `Empty` | `Prefs` | UI preferences of the calling device, stored by the core so they survive a WebView without persistent storage. |
@@ -98,7 +96,7 @@ Unknown fields must be ignored by both sides. Timestamps are milliseconds since 
 - `thread.completed`: the native runtime confirmed a live turn ended with a normal stop reason. Emitted once per turn and never inferred from history, idle status, or startup events. Carries `{ thread: ThreadSummary }` and reaches all connections.
 - `threads.upserted` / `threads.removed`: the thread list changed (new session, title, status, link, history refresh). Sent to every connection.
 - `agents.changed`: a single agent with a newly observed official rate-limit snapshot. The core also broadcasts the updated agent list via `agents.updated`.
-- `agents.updated`, `projects.updated`, `index.progress`, `remote.updated`, `voice.progress`, `update.progress`.
+- `agents.updated`, `projects.updated`, `index.progress`, `remote.updated`, `voice.progress`.
 - `storage.updated`: `storage.set` changed a folder. Carries the new `StorageStatus`; clients update `AppInfo.quickChatDirs` from it.
 - `app.navigate`: the desktop shell asks its window to show a thread, for example after a notification click. Only local clients receive it.
 - `app.resync`: replace cached lists and snapshots of open threads after a history replacement or missed events.
