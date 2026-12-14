@@ -28,8 +28,6 @@ jobs:
     env:
       RUST_TARGET: ${{ matrix.target }}
       TARGET_RELEASE_DIR: ${{ matrix.target && format('target/{0}/release', matrix.target) || 'target/release' }}
-    outputs:
-      updater: ${{ steps.signing.outputs.updater }}
     strategy:
       fail-fast: false
       matrix:
@@ -123,13 +121,10 @@ jobs:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           WINDOWS_CODESIGN_PFX: ${{ secrets.WINDOWS_CODESIGN_PFX }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          VERRE_UPDATER_PUBKEY: ${{ secrets.VERRE_UPDATER_PUBKEY }}
         run: |
           {
             echo "apple=$(if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then echo true; else echo false; fi)"
             echo "windows=$(if [ -n "$WINDOWS_CODESIGN_PFX" ]; then echo true; else echo false; fi)"
-            echo "updater=$(if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] && [ -n "$VERRE_UPDATER_PUBKEY" ]; then echo true; else echo false; fi)"
           } >> "$GITHUB_OUTPUT"
 
       - name: Enable macOS signing and notarization (optional)
@@ -191,33 +186,16 @@ jobs:
           "VERRE_WINDOWS_SIGNING_CONFIG=$config" >> $env:GITHUB_ENV
           "VERRE_WINDOWS_SIGNING_THUMBPRINT=$thumbprint" >> $env:GITHUB_ENV
 
-      - name: Configure updater signing (optional)
-        if: steps.signing.outputs.updater == 'true'
-        shell: pwsh
-        env:
-          VERRE_UPDATER_PUBKEY: ${{ secrets.VERRE_UPDATER_PUBKEY }}
-        run: |
-          $config = Join-Path $env:RUNNER_TEMP "verre-updater.json"
-          @{
-            bundle = @{ createUpdaterArtifacts = $true }
-            plugins = @{ updater = @{ pubkey = $env:VERRE_UPDATER_PUBKEY.Trim() } }
-          } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $config
-          "VERRE_UPDATER_CONFIG=$config" >> $env:GITHUB_ENV
-
       - name: Build desktop app
         working-directory: apps/desktop
         shell: pwsh
         env:
           APPIMAGE_EXTRACT_AND_RUN: ${{ runner.os == 'Linux' && '1' || '' }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          VERRE_UPDATER_PUBKEY: ${{ secrets.VERRE_UPDATER_PUBKEY }}
         run: |
           $tauriArgs = @("build")
           if ($env:RUST_TARGET) { $tauriArgs += @("--target", $env:RUST_TARGET) }
           if ($env:RUNNER_OS -eq "Windows") { $tauriArgs += @("--bundles", "nsis") }
           if ($env:VERRE_WINDOWS_SIGNING_CONFIG) { $tauriArgs += @("--config", $env:VERRE_WINDOWS_SIGNING_CONFIG) }
-          if ($env:VERRE_UPDATER_CONFIG) { $tauriArgs += @("--config", $env:VERRE_UPDATER_CONFIG) }
           pnpm dlx @tauri-apps/cli@2.12.6 @tauriArgs
 
       - name: Test Linux AppImage
@@ -340,26 +318,13 @@ jobs:
             Windows)
               ext=".exe"
               copy_as "Verre-$VERSION-windows-x64-setup.exe" "$B"/nsis/*.exe
-              set -- "$B"/nsis/*.exe.sig
-              if [ "$#" -eq 1 ] && [ -s "$1" ]; then
-                cp -- "$1" "dist-release/Verre-$VERSION-windows-x64-setup.exe.sig"
-              fi
               ;;
             macOS)
               copy_as "Verre-$VERSION-$ASSET_TARGET.dmg" "$B"/dmg/*.dmg
               ditto -c -k --keepParent "$B/macos/Verre.app" "dist-release/verre-portable-$ASSET_TARGET.zip"
-              set -- "$B"/macos/*.app.tar.gz
-              if [ "$#" -eq 1 ] && [ -s "$1" ] && [ -s "$1.sig" ]; then
-                cp -- "$1" "dist-release/verre-updater-$ASSET_TARGET.app.tar.gz"
-                cp -- "$1.sig" "dist-release/verre-updater-$ASSET_TARGET.app.tar.gz.sig"
-              fi
               ;;
             Linux)
               copy_as "Verre-$VERSION-linux-x64.AppImage" "$B"/appimage/*.AppImage
-              set -- "$B"/appimage/*.AppImage.sig
-              if [ "$#" -eq 1 ] && [ -s "$1" ]; then
-                cp -- "$1" "dist-release/Verre-$VERSION-linux-x64.AppImage.sig"
-              fi
               copy_as "Verre-$VERSION-linux-x64.deb" "$B"/deb/*.deb
               ;;
             *)
@@ -475,56 +440,21 @@ jobs:
         shell: bash
         env:
           GH_REPO: ${{ github.repository }}
-          UPDATER_EXPECTED: ${{ needs.build.outputs.updater }}
         run: |
           sigs=$(find dist-release -maxdepth 1 -name '*.sig' -type f -size +0c | wc -l)
           count=$(find dist-release -maxdepth 1 -name '*' -type f -size +0c | wc -l)
-          if [ "$UPDATER_EXPECTED" = "true" ]; then
-            if [ "$sigs" -ne 4 ] || [ "$count" -ne 18 ]; then
-              printf 'Expected 18 signed release assets with 4 signatures, found count=%s sigs=%s\n' "$count" "$sigs" >&2
-              exit 1
-            fi
-          else
-            if [ "$sigs" -ne 0 ] || [ "$count" -ne 12 ]; then
-              printf 'Expected 12 unsigned release assets, found count=%s sigs=%s\n' "$count" "$sigs" >&2
-              exit 1
-            fi
+          if [ "$sigs" -ne 0 ] || [ "$count" -ne 12 ]; then
+            printf 'Expected 12 release assets with no updater signatures, found count=%s sigs=%s\n' "$count" "$sigs" >&2
+            exit 1
           fi
           node - <<'EOF'
           const fs = require("fs");
-          const path = require("path");
           const dir = "dist-release";
           const tag = process.env.RELEASE_TAG;
           const version = tag.replace(/^v/i, "");
           const repo = process.env.GH_REPO;
           const files = fs.readdirSync(dir);
           const urlOf = (name) => `https://github.com/${repo}/releases/download/${tag}/${encodeURIComponent(name)}`;
-          if (process.env.UPDATER_EXPECTED === "true") {
-            const pick = (re) => {
-              const match = files.find((name) => re.test(name));
-              if (!match) throw new Error(`Missing release asset matching ${re}`);
-              const sig = `${match}.sig`;
-              if (!files.includes(sig)) throw new Error(`Missing updater signature ${sig}`);
-              return {
-                signature: fs.readFileSync(path.join(dir, sig), "utf8").trim(),
-                url: urlOf(match),
-              };
-            };
-            const manifest = {
-              version,
-              pub_date: new Date().toISOString(),
-              platforms: {
-                "windows-x86_64": pick(/^Verre-.*-windows-x64-setup\.exe$/),
-                "darwin-aarch64": pick(/^verre-updater-macos-arm64\.app\.tar\.gz$/),
-                "darwin-x86_64": pick(/^verre-updater-macos-x64\.app\.tar\.gz$/),
-                "linux-x86_64": pick(/^Verre-.*-linux-x64\.AppImage$/),
-              },
-            };
-            fs.writeFileSync(path.join(dir, "latest.json"), JSON.stringify(manifest, null, 2) + "\n");
-            for (const name of files) {
-              if (name.endsWith(".sig")) fs.unlinkSync(path.join(dir, name));
-            }
-          }
           const winExe = `Verre-${version}-windows-x64-setup.exe`;
           const macArm = `Verre-${version}-macos-arm64.dmg`;
           const macX64 = `Verre-${version}-macos-x64.dmg`;
@@ -533,7 +463,7 @@ jobs:
           const body = [
             "## What's changed",
             "",
-            "<!-- List the user-visible changes here before publishing. Verre shows this section in Settings > About when the update is offered. -->",
+            "<!-- List the user-visible changes here before publishing. -->",
             "",
             "## Downloads",
             "",

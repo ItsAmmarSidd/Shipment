@@ -34,6 +34,10 @@ use verre_core::{home::Home, registry::Registry, server::Server, Core};
 
 const REMOTE_HOST: &str = "verre.example.test:8443";
 const REMOTE_ORIGIN: &str = "https://verre.example.test:8443";
+// Each fake Tailscale call starts a fresh copy of this large debug test binary, and the
+// exercise makes dozens of them in sequence. On Windows that costs about 0.25 s each (2-3 s
+// when the copy is scanned for the first time), so one pass takes about 35-45 s on a laptop.
+const EXERCISE_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn main() {
     #[cfg(feature = "codex")]
@@ -145,17 +149,17 @@ fn main() {
                 return;
             }
             tokio::time::timeout(
-                Duration::from_secs(30),
+                EXERCISE_TIMEOUT,
                 exercise(path, &cwd, &fake_bin, marker_port),
             )
             .await
             .unwrap();
             #[cfg(feature = "claude")]
-            tokio::time::timeout(Duration::from_secs(30), claude::exercise())
+            tokio::time::timeout(EXERCISE_TIMEOUT, claude::exercise())
                 .await
                 .unwrap();
             #[cfg(feature = "codex")]
-            tokio::time::timeout(Duration::from_secs(30), codex::exercise())
+            tokio::time::timeout(EXERCISE_TIMEOUT, codex::exercise())
                 .await
                 .unwrap();
         });
