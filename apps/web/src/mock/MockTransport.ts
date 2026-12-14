@@ -892,6 +892,18 @@ export class MockTransport implements Transport {
       const language = markdown ? "markdown" : (path.split(".").at(-1) ?? null);
       return { path, resolvedPath, sizeBytes: new TextEncoder().encode(text).length, content: { kind: "text", text, language, truncated: false } };
     },
+    "workspace.createWorktree": () => {
+      throw new RpcFailure("bad_request", "Worktrees are not available in the demo");
+    },
+    "workspace.checkWorktreeRemoval": () => ({
+      blockedReason: "Worktrees are not available in the demo",
+      changedFiles: 0,
+      branch: null,
+      branchMerged: false,
+    }),
+    "workspace.removeWorktree": () => {
+      throw new RpcFailure("bad_request", "Worktrees are not available in the demo");
+    },
     "workspace.worktrees": (params) => {
       if (!/[\\/]verre(?:-preview-drawer)?$/i.test(params.cwd)) return { isRepo: false, mainRoot: null, worktrees: [] };
       const main = params.cwd.replace(/-preview-drawer$/i, "");
