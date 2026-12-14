@@ -176,6 +176,9 @@ pub struct AppInfo {
     pub quick_chat_dirs: Vec<String>,
     /// This connection comes from another device.
     pub remote_client: bool,
+    /// Development-only feature flags that are on. Always empty in release builds; never a
+    /// user setting.
+    pub dev_flags: Vec<String>,
 }
 
 // --- agents ------------------------------------------------------------------------------------
