@@ -1,7 +1,6 @@
 mod autostart;
 mod core;
 mod fonts;
-mod updater;
 
 use std::error::Error;
 use std::ffi::OsStr;
@@ -9,7 +8,7 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Mutex, Weak};
 use std::time::Duration;
 
 #[cfg(any(target_os = "windows", test))]
@@ -104,28 +103,12 @@ pub fn run() -> Result<()> {
         )
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin({
-            let mut updater = tauri_plugin_updater::Builder::new();
-            if let Some(pubkey) = option_env!("VERRE_UPDATER_PUBKEY")
-                .map(str::trim)
-                .filter(|key| !key.is_empty())
-            {
-                updater = updater.pubkey(pubkey);
-            }
-            updater.build()
-        })
         .setup(move |app| {
             let tag = tag.as_deref();
             let handle_app = app.handle().clone();
             let core = tauri::async_runtime::block_on(crate::core::start());
             let (language_rx, lang) = match core {
                 Ok(mut handle) => {
-                    if let Some(core_arc) = handle.embedded_core.upgrade() {
-                        core_arc.set_updater(Arc::new(crate::updater::DesktopUpdater::new(
-                            handle_app.clone(),
-                            Arc::downgrade(&core_arc),
-                        )));
-                    }
                     app.manage(CoreShutdown(Mutex::new(handle.shutdown.take())));
                     let language_rx = handle.language_rx.clone();
                     let initial_lang = language_rx.as_ref().and_then(|rx| rx.borrow().clone());

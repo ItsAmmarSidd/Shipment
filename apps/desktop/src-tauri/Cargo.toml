@@ -24,7 +24,6 @@ tokio = { version = "1", features = ["sync", "time"] }
 verre-proto = { path = "../../../crates/verre-proto" }
 tauri-plugin-notification = "2"
 tauri-plugin-dialog = "2"
-tauri-plugin-updater = "2"
 auto-launch = "0.6"
 
 [target.'cfg(target_os = "windows")'.dependencies]

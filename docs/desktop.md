@@ -33,15 +33,14 @@ too, point the `VERRE_HOME` environment variable at another folder:
 2. Move the `.verre` folder from your user folder to a folder that only Verre
    uses, for example `D:\VerreData`. Skip this to start with empty settings and
    history. A folder inside the install location, such as
-   `D:\Software\Verre\userdata`, also works: updates and the uninstaller only
-   remove the files they installed.
+   `D:\Software\Verre\userdata`, also works: the uninstaller only removes the
+   files it installed.
 3. Set the user environment variable `VERRE_HOME` to the full path of that
    folder: run `setx VERRE_HOME "D:\VerreData"`, or use **Edit environment
    variables for your account** in Windows search (type the path without quotes).
 4. Start Verre and check **Verre data** in **Settings → Storage**.
 
-The installed app keeps updating itself, showing notifications and starting at
-sign-in, and `verre serve` uses the same folder.
+The installed app shows notifications and starts at sign-in, and `verre serve` uses the same folder.
 
 Quick chats kept in the data folder can only be continued from their original
 folder after such a move. To keep continuing them, leave a link at the old
@@ -68,7 +67,7 @@ removes the data folder: the `VERRE_HOME` folder and `%USERPROFILE%\.verre`. A
 folder is removed only when everything in it is something Verre creates;
 otherwise the uninstaller leaves it and names it in a message. Links inside it,
 such as junctions an agent created in a quick chat, are removed without
-touching what they point to. Updates never remove data. Folders chosen in
+touching what they point to. Folders chosen in
 **Settings → Storage** are left in place; delete them yourself. On macOS and
 Linux, delete the data folder yourself after removing the app.
 
@@ -158,8 +157,6 @@ After pushing a version tag, start the release workflow from `main` with
 for verification and packaging. The platform jobs reuse dependency caches
 across releases. The workflow attaches the installers only after verification
 and every package job pass, then leaves the release as a draft for publication.
-Before publishing, fill in the draft's **What's changed** section: Settings →
-About shows it, without the download table, when the update is offered.
 
 ## Icons
 

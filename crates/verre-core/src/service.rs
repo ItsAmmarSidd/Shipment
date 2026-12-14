@@ -21,7 +21,6 @@ use crate::{
     registry::Registry,
     sessions::Sessions,
     storage::{Filter, Index, SearchScope},
-    updater::{GithubReleasesUpdater, UpdateDriver},
     voice::VoiceManager,
     workspace,
 };
@@ -56,7 +55,6 @@ pub struct Core {
     storage_change: Mutex<()>,
     pub(crate) idle_options: std::sync::Mutex<crate::sessions::IdleOptionReads>,
     agent_config_epochs: std::sync::Mutex<HashMap<String, u64>>,
-    updater: RwLock<Arc<dyn UpdateDriver>>,
     pub home: Home,
 }
 
@@ -128,7 +126,6 @@ impl Core {
             storage_change: Mutex::new(()),
             idle_options: Default::default(),
             agent_config_epochs: Default::default(),
-            updater: RwLock::new(Arc::new(GithubReleasesUpdater)),
         })
     }
 
@@ -382,7 +379,8 @@ impl Core {
         }
     }
 
-    pub async fn prepare_for_update(&self) {
+    pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
         let mut tasks = tokio::task::JoinSet::new();
         for thread in self.sessions.snapshot() {
             tasks.spawn(async move { thread.shutdown().await });
@@ -391,11 +389,6 @@ impl Core {
         self.voice.unload().await;
         self.registry().shutdown().await;
         self.log_native_drift();
-    }
-
-    pub async fn shutdown(&self) {
-        self.shutting_down.store(true, Ordering::Release);
-        self.prepare_for_update().await;
     }
 
     pub(crate) fn log_native_drift(&self) {
@@ -1800,36 +1793,6 @@ impl Core {
         });
         Ok(status)
     }
-
-    pub fn set_updater(&self, driver: Arc<dyn UpdateDriver>) {
-        *self.updater.write().unwrap() = driver;
-    }
-
-    pub(crate) async fn check_update(&self, remote_client: bool) -> Result<UpdateCheckResult> {
-        let driver = self.updater.read().unwrap().clone();
-        let mut result = driver.check().await?;
-        if remote_client {
-            result.can_auto_install = false;
-        }
-        Ok(result)
-    }
-
-    pub(crate) async fn install_update(
-        self: &Arc<Self>,
-        params: UpdateInstallParams,
-    ) -> Result<UpdateInstallResult> {
-        if !params.force.unwrap_or(false) && self.sessions.has_active_work() {
-            return Err(AgentError::new(
-                ErrorCode::BackgroundWork,
-                "Active sessions or background processes are still running",
-            ));
-        }
-        let driver = self.updater.read().unwrap().clone();
-        let core = Arc::clone(self);
-        driver
-            .install(Arc::new(move |event| core.publish(event)))
-            .await
-    }
 }
 
 /// Where the options shown for a thread without a running agent came from.
@@ -2809,63 +2772,5 @@ mod tests {
         assert!(!found.contains(&hit("top", false)), "{found:?}");
         assert!(found.contains(&hit("nested", false)), "{found:?}");
         assert!(search(true, false).contains(&hit("top", false)));
-    }
-
-    struct StubUpdater;
-
-    impl UpdateDriver for StubUpdater {
-        fn check(&self) -> crate::updater::UpdateFuture<'_, UpdateCheckResult> {
-            Box::pin(async {
-                Ok(UpdateCheckResult {
-                    current_version: "0.3.0".into(),
-                    latest_version: Some("0.3.1".into()),
-                    available: true,
-                    can_auto_install: true,
-                    release_url: None,
-                    notes: None,
-                    published_at: None,
-                })
-            })
-        }
-
-        fn install(
-            &self,
-            _publish: Arc<dyn Fn(ServerEvent) + Send + Sync>,
-        ) -> crate::updater::UpdateFuture<'_, UpdateInstallResult> {
-            Box::pin(async {
-                Ok(UpdateInstallResult {
-                    restarting: true,
-                    opened_external: false,
-                })
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn install_update_blocks_active_work_unless_forced() {
-        let root = tempfile::tempdir().unwrap();
-        let home = Home::open(root.path().join(".verre"), root.path().into()).unwrap();
-        let core = Core::new(home, Registry::default());
-        core.set_updater(Arc::new(StubUpdater));
-
-        let idle_res = core
-            .install_update(UpdateInstallParams::default())
-            .await
-            .unwrap();
-        assert!(idle_res.restarting);
-
-        core.sessions
-            .insert_test_status(&core, "t-run", ThreadStatus::Running);
-        let blocked = core
-            .install_update(UpdateInstallParams::default())
-            .await
-            .unwrap_err();
-        assert_eq!(blocked.code, ErrorCode::BackgroundWork);
-
-        let forced = core
-            .install_update(UpdateInstallParams { force: Some(true) })
-            .await
-            .unwrap();
-        assert!(forced.restarting);
     }
 }

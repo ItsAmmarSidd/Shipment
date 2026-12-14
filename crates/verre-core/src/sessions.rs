@@ -175,16 +175,6 @@ impl Sessions {
             state.summary.agent_id == agent_id && state.session.is_some()
         })
     }
-
-    pub(crate) fn has_active_work(&self) -> bool {
-        self.snapshot().into_iter().any(|thread| {
-            let busy = matches!(
-                thread.state.lock().unwrap().summary.status,
-                ThreadStatus::Running | ThreadStatus::AwaitingInput
-            );
-            busy || thread.background_processes() > 0
-        })
-    }
 }
 
 impl Core {
@@ -2777,16 +2767,6 @@ fn new_summary(
     };
     summary.internal = crate::storage::classified(&summary);
     summary
-}
-
-#[cfg(test)]
-impl Sessions {
-    pub(crate) fn insert_test_status(&self, core: &Arc<Core>, id: &str, status: ThreadStatus) {
-        let mut summary = new_summary("codex", id, id.into(), None);
-        summary.status = status;
-        let state = Timeline::new(summary);
-        self.insert(Arc::new(Thread::new(core, state)));
-    }
 }
 
 #[cfg(test)]
