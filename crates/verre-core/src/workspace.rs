@@ -108,7 +108,7 @@ impl Repository {
         Ok(self
             .run_exit(args, limit, timeout)
             .await?
-            .map(|(status, data)| (status.success(), data)))
+            .map(|(status, data, _)| (status.success(), data)))
     }
 
     async fn run_exit(
@@ -116,8 +116,11 @@ impl Repository {
         args: &[&str],
         limit: usize,
         timeout: Duration,
-    ) -> Result<Option<(std::process::ExitStatus, Capture)>> {
-        let mut cmd = tokio::process::Command::new("git");
+    ) -> Result<Option<(std::process::ExitStatus, Capture, Capture)>> {
+        let Ok(git) = git_program() else {
+            return Ok(None);
+        };
+        let mut cmd = tokio::process::Command::new(git);
         cmd.current_dir(&self.root)
             .args([
                 "-c",
@@ -135,7 +138,7 @@ impl Repository {
             .env_remove("GIT_COMMON_DIR")
             .env_remove("GIT_INDEX_FILE")
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(windows)]
@@ -148,13 +151,18 @@ impl Repository {
             Err(error) => return Err(internal(error)),
         };
         let stdout = child.stdout.take().expect("piped git stdout");
-        let (status, data) = tokio::time::timeout(timeout, async {
-            tokio::try_join!(child.wait(), capture_async(stdout, limit))
+        let stderr = child.stderr.take().expect("piped git stderr");
+        let (status, data, errors) = tokio::time::timeout(timeout, async {
+            tokio::try_join!(
+                child.wait(),
+                capture_async(stdout, limit),
+                capture_async(stderr, 4096)
+            )
         })
         .await
         .map_err(|_| internal("Git command timed out"))?
         .map_err(internal)?;
-        Ok(Some((status, data)))
+        Ok(Some((status, data, errors)))
     }
 
     async fn disable_filters(&mut self) -> Result<()> {
@@ -334,23 +342,46 @@ impl Repository {
         }
     }
 
-    /// Runs a read-only git command and reports its exit code and output. Anything that is not
-    /// an answer from git (it is missing, it timed out, a signal ended it) is an error, so a
-    /// caller never reads "git did not answer" as "no".
+    /// Runs a read-only git command and reports its exit code, output and error text. Anything
+    /// that is not an answer from git (it is missing, it timed out, a signal ended it) is an
+    /// error, so a caller never reads "git did not answer" as "no".
     pub(crate) async fn answer(
         &self,
         args: &[&str],
         limit: usize,
         timeout: Duration,
-    ) -> Result<(i32, Vec<u8>)> {
-        let Some((status, data)) = self.run_exit(args, limit, timeout).await? else {
-            return Err(internal("Git is not installed or could not be started"));
+    ) -> Result<(i32, Vec<u8>, String)> {
+        git_program()?;
+        let Some((status, data, errors)) = self.run_exit(args, limit, timeout).await? else {
+            return Err(internal("Git could not be started"));
         };
         let code = status
             .code()
             .ok_or_else(|| internal("Git was stopped before it answered"))?;
-        Ok((code, data.data))
+        Ok((
+            code,
+            data.data,
+            String::from_utf8_lossy(&errors.data).into_owned(),
+        ))
     }
+}
+
+/// Git, found once as an absolute path from `PATH` alone, so a `git.exe` in the current folder
+/// or in a project is never started. Every Git call, lookup or change, uses this path.
+pub(crate) fn git_program() -> Result<&'static Path> {
+    static GIT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(git) = GIT.get() {
+        return Ok(git);
+    }
+    let name = if cfg!(windows) { "git.exe" } else { "git" };
+    let found = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| {
+            bad_request("Git was not found. Install Git and make sure it is on your PATH")
+        })?;
+    Ok(GIT.get_or_init(|| found))
 }
 
 pub async fn git_status(cwd: &Path) -> Result<GitStatusResult> {

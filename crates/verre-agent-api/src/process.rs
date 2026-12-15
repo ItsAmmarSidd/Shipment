@@ -248,24 +248,6 @@ impl Process {
         self.tree.terminate()?;
         self.wait().await
     }
-
-    /// Ends the process and everything it started, and returns only once none of them is left.
-    /// An error means some member was still alive after `limit`, so nothing may assume the
-    /// files it used are free.
-    pub async fn kill_and_confirm(&self, limit: Duration) -> io::Result<()> {
-        self.kill().await?;
-        let deadline = tokio::time::Instant::now() + limit;
-        while !self.tree.members(self.pid).is_empty() {
-            if tokio::time::Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "a process did not stop",
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        Ok(())
-    }
 }
 
 impl Drop for Process {
