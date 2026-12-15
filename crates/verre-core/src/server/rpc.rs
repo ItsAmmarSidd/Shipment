@@ -484,7 +484,15 @@ async fn call(
         "workspace.createWorktree" => {
             client.desktop()?;
             worktrees_available()?;
-            output(core.create_worktree(parse(params)?).await?)
+            let params = parse(params)?;
+            let core = core.clone();
+            // Finishes or cleans up even if this connection drops, so a closed window never
+            // leaves a branch or folder half made.
+            output(
+                tokio::spawn(async move { core.create_worktree(params).await })
+                    .await
+                    .map_err(internal)??,
+            )
         }
         "workspace.checkWorktreeRemoval" | "workspace.removeWorktree" => {
             client.desktop()?;

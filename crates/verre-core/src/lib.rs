@@ -19,6 +19,7 @@ mod sessions;
 pub mod storage;
 mod voice;
 pub mod workspace;
+mod worktree;
 
 pub use service::{Core, WindowTheme};
 

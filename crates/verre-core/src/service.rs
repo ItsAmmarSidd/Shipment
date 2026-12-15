@@ -225,7 +225,7 @@ impl Core {
         params: WorktreeCreateParams,
     ) -> Result<WorktreeCreateResult> {
         let (path, branch) =
-            workspace::create_worktree(Path::new(params.cwd.trim()), &params.title).await?;
+            crate::worktree::create(Path::new(params.cwd.trim()), &params.title).await?;
         Ok(WorktreeCreateResult {
             path: path.to_string_lossy().into_owned(),
             branch,
