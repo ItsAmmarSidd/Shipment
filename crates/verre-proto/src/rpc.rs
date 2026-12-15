@@ -783,6 +783,10 @@ pub struct WorktreeCreateParams {
 pub struct WorktreeCreateResult {
     pub path: String,
     pub branch: String,
+    /// Set when the worktree is ready but the project's own `post-checkout` hook failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

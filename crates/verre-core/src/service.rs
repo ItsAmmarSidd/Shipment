@@ -229,6 +229,7 @@ impl Core {
         Ok(WorktreeCreateResult {
             path: path.to_string_lossy().into_owned(),
             branch,
+            warning: None,
         })
     }
 
