@@ -27,7 +27,9 @@ No feature may put a user's AI accounts at risk of suspension; this outranks spe
 
 ## Git and delivery rules
 
-- One branch and one pull request per slice. Never push to `main`; the Founder merges.
+- One branch and one pull request per slice, always based on `main`. Never push to `main`.
+- The orchestrator may push slice branches, open their pull requests, and merge a lower-risk slice once every check is green and both an independent reviewer and the orchestrator have passed it. The Founder merges anything that deletes files, commits or pushes code, or touches vendor accounts, safety or phone access, and any change to this rule.
+- At most two builders at once, each in its own working copy, on slices that touch different files.
 - Pushes ask the user every time, even to a feature branch, and the core protects the default branch.
 - A paired phone may view and approve, but never stages, commits or pushes.
 - Deleting a worktree never touches any agent's chat files, and unlinks shared folders first.
