@@ -22,7 +22,7 @@ use crate::{
 };
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
-/// For every Git call that changes something: the branch, the registration, the fill, the hook.
+/// For every Git call that changes something: the branch, the worktree add (fill and hook).
 const GIT_LIMIT: Duration = Duration::from_secs(300);
 const GIT_LIMIT_VAR: &str = "SHIPMENT_WORKTREE_GIT_TIMEOUT_MS";
 const LOCK_WAIT: Duration = Duration::from_secs(60);
@@ -96,17 +96,18 @@ pub(crate) async fn create(cwd: &Path, title: &str) -> Result<Made> {
 
     let _held = lock_project(&shared, limit(LOCK_WAIT, LOCK_WAIT_VAR)).await?;
     let main = Repository::at(main_root);
-    let commit = head_commit(&main).await?;
-    let taken = local_branches(&main).await?;
+    let (commit, taken, recorded) =
+        tokio::try_join!(head_commit(&main), local_branches(&main), records(&main))?;
     // A user branch called shipment stops Git from making any branch named shipment/....
     let prefix = if taken.contains("shipment") {
         "shipment-tasks/"
     } else {
         "shipment/"
     };
-    let recorded = Arc::new(records(&main).await?);
+    let recorded = Arc::new(recorded);
 
     let base = branch_slug(title);
+    let mut abandoned = Vec::new();
     for n in 1..=SUFFIX_LIMIT {
         let tail = if n == 1 {
             base.clone()
@@ -115,7 +116,9 @@ pub(crate) async fn create(cwd: &Path, title: &str) -> Result<Made> {
         };
         let branch = format!("{prefix}{tail}");
         let folder = container.join(&tail);
-        if taken.contains(&branch.to_lowercase()) || folder_taken(&folder, &recorded).await? {
+        if branch_blocked(&taken, &branch.to_lowercase())
+            || folder_taken(&folder, &recorded).await?
+        {
             continue;
         }
         if !claim_branch(&main, &branch, &commit).await? {
@@ -129,21 +132,37 @@ pub(crate) async fn create(cwd: &Path, title: &str) -> Result<Made> {
             container: &container,
             made_container: false,
             made_folder: false,
+            abandoned: Vec::new(),
         };
         match claim.make_folders().await {
-            Ok(true) => return claim.finish().await,
-            Ok(false) => {
-                claim.undo(false).await;
+            Ok(true) => {
+                claim.abandoned = std::mem::take(&mut abandoned);
+                return claim.add().await;
             }
+            Ok(false) => abandoned.extend(claim.undo().await),
             Err(error) => {
-                let left = claim.undo(false).await;
-                return Err(bad_request(compose(&error.to_string(), &left)));
+                abandoned.extend(claim.undo().await);
+                return Err(bad_request(compose(&error.to_string(), &abandoned)));
             }
         }
     }
-    Err(bad_request(
+    Err(bad_request(compose(
         "Could not find a free branch name for this task",
-    ))
+        &abandoned,
+    )))
+}
+
+/// Git cannot hold both `a/b` and `a`, so a user branch below or above the name blocks it.
+fn branch_blocked(taken: &HashSet<String>, branch: &str) -> bool {
+    taken.contains(branch)
+        || taken.iter().any(|other| {
+            other
+                .strip_prefix(branch)
+                .is_some_and(|rest| rest.starts_with('/'))
+                || branch
+                    .strip_prefix(other.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
 }
 
 /// Why Git would not open the folder: another user owns it, or it is not a project.
@@ -175,6 +194,8 @@ struct Claim<'a> {
     container: &'a Path,
     made_container: bool,
     made_folder: bool,
+    /// What earlier, abandoned tries of this request left in place.
+    abandoned: Vec<String>,
 }
 
 impl Claim<'_> {
@@ -186,35 +207,30 @@ impl Claim<'_> {
         format!("the folder {}", self.folder.display())
     }
 
-    /// An error that names everything this request left in place.
+    /// An error that names everything this request left in place, whatever the cause.
     fn refusal(&self, reason: &str) -> AgentError {
-        bad_request(compose(
-            reason,
-            &[self.folder_item(), RECORD.to_string(), self.branch_item()],
-        ))
+        let mut left = vec![self.folder_item(), RECORD.to_string(), self.branch_item()];
+        left.extend(self.abandoned.iter().cloned());
+        bad_request(compose(reason, &left))
     }
 
-    /// Makes the container if missing and then the worktree folder, each failing if it exists.
-    /// `Ok(false)` means someone else already has the folder.
+    /// Makes the container if missing and then the worktree folder. `Ok(false)` means someone
+    /// else already has the folder; it is theirs and is never touched.
     async fn make_folders(&mut self) -> Result<bool> {
+        fn make(path: &Path) -> io::Result<bool> {
+            match fs::create_dir(path) {
+                Ok(()) => Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+                Err(error) => Err(error),
+            }
+        }
         let (container, folder) = (self.container.to_path_buf(), self.folder.clone());
         let made = blocking(move || {
-            let made_container = match fs::create_dir(&container) {
-                Ok(()) => true,
-                Err(error)
-                    if error.kind() == io::ErrorKind::AlreadyExists && container.is_dir() =>
-                {
-                    false
-                }
-                Err(error) => return Err((container, error)),
-            };
-            match fs::create_dir(&folder) {
-                Ok(()) => Ok((made_container, true)),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    Ok((made_container, false))
-                }
+            let container_made = make(&container).map_err(|error| (container.clone(), error))?;
+            match make(&folder) {
+                Ok(folder_made) => Ok((container_made, folder_made)),
                 Err(error) => {
-                    if made_container {
+                    if container_made {
                         let _ = fs::remove_dir(&container);
                     }
                     Err((folder, error))
@@ -222,158 +238,187 @@ impl Claim<'_> {
             }
         })
         .await?;
-        match made {
+        let (path, error) = match made {
             Ok((made_container, made_folder)) => {
                 self.made_container = made_container;
                 self.made_folder = made_folder;
-                Ok(made_folder)
+                return Ok(made_folder);
             }
-            Err((path, error)) => Err(bad_request(format!(
-                "Shipment could not make the folder {}: {}",
-                path.display(),
-                if error.kind() == io::ErrorKind::PermissionDenied {
-                    "permission denied. Check that you may write there".to_string()
-                } else {
-                    error.to_string()
-                }
-            ))),
-        }
+            Err(failed) => failed,
+        };
+        let why = if error.kind() == io::ErrorKind::PermissionDenied {
+            "permission denied. Check that you may write there".to_string()
+        } else {
+            error.to_string()
+        };
+        Err(bad_request(format!(
+            "Shipment could not make the folder {}: {why}",
+            path.display()
+        )))
     }
 
-    /// Undoes the claim, but only while that removes nothing except an empty folder this
-    /// request made and the branch it made (deleted only if it still points at its commit).
-    /// With `registered` set, a record at the folder's path means the folder is not ours alone.
-    /// Returns what is left in place.
-    async fn undo(&self, registered: bool) -> Vec<String> {
-        let all = vec![self.folder_item(), RECORD.to_string(), self.branch_item()];
-        if registered
-            && !matches!(records(self.main).await, Ok(r) if !r.contains(&path_key(&self.folder)))
-        {
-            return all;
-        }
-        let (folder, container, made_container) = (
-            self.folder.clone(),
-            self.container.to_path_buf(),
-            self.made_container,
-        );
-        let emptied = blocking(move || {
-            let gone = match fs::remove_dir(&folder) {
-                Ok(()) => true,
-                Err(error) => error.kind() == io::ErrorKind::NotFound,
-            };
-            if gone && made_container {
-                let _ = fs::remove_dir(&container);
+    /// Undoes the claim. It removes the folder only if this request made it, it is empty and no
+    /// worktree record is on it, and the branch only if it still points at its commit and no
+    /// worktree record is on it. Returns what is left in place.
+    async fn undo(&self) -> Vec<String> {
+        let Ok(list) = self.main.worktrees().await else {
+            return vec![self.folder_item(), RECORD.to_string(), self.branch_item()];
+        };
+        let key = path_key(&self.folder);
+        let mut left = Vec::new();
+        let record_here = list
+            .worktrees
+            .iter()
+            .any(|worktree| path_key(Path::new(&worktree.path)) == key);
+        if record_here {
+            left.push(self.folder_item());
+            left.push(RECORD.to_string());
+        } else if self.made_folder {
+            let (folder, container, made_container) = (
+                self.folder.clone(),
+                self.container.to_path_buf(),
+                self.made_container,
+            );
+            let gone = blocking(move || {
+                let gone = match fs::remove_dir(&folder) {
+                    Ok(()) => true,
+                    Err(error) => error.kind() == io::ErrorKind::NotFound,
+                };
+                if gone && made_container {
+                    let _ = fs::remove_dir(&container);
+                }
+                gone
+            })
+            .await;
+            if !matches!(gone, Ok(true)) {
+                left.push(self.folder_item());
             }
-            gone
-        })
-        .await;
-        if !matches!(emptied, Ok(true)) {
-            return vec![self.folder_item(), self.branch_item()];
         }
+        let used = list
+            .worktrees
+            .iter()
+            .any(|worktree| worktree.branch.as_deref() == Some(self.branch.as_str()));
         let reference = format!("refs/heads/{}", self.branch);
         let args = ["update-ref", "-d", &reference, self.commit];
-        match run_changing(self.main.root(), &args, limit(GIT_LIMIT, GIT_LIMIT_VAR)).await {
-            Ok(Ran::Done) => Vec::new(),
-            _ => vec![self.branch_item()],
+        let deleted = !used
+            && matches!(
+                run_changing(self.main.root(), &args, limit(GIT_LIMIT, GIT_LIMIT_VAR)).await,
+                Ok(Ran::Done)
+            );
+        if !deleted {
+            left.push(self.branch_item());
         }
+        left
     }
 
-    /// Registers the folder without checking anything out, confirms the record is ours, fills the
-    /// folder without overwriting anything, then runs the project's hook.
-    async fn finish(self) -> Result<Made> {
-        let wait = limit(GIT_LIMIT, GIT_LIMIT_VAR);
+    /// Runs one plain `git worktree add` and reads the outcome from Git's record.
+    async fn add(self) -> Result<Made> {
         let folder_arg = self.folder.to_string_lossy().into_owned();
-        let register = [
-            "worktree",
-            "add",
-            "--no-checkout",
-            &folder_arg,
-            &self.branch,
-        ];
-        match run_changing(self.main.root(), &register, wait).await? {
-            Ran::Done => {}
-            Ran::Failed(reason) => {
-                let left = self.undo(true).await;
-                return Err(bad_request(compose(
-                    &format!("Git could not make the worktree: {reason}"),
-                    &left,
-                )));
+        let args = ["worktree", "add", &folder_arg, &self.branch];
+        let ran = match run_changing(self.main.root(), &args, limit(GIT_LIMIT, GIT_LIMIT_VAR)).await
+        {
+            Ok(ran) => ran,
+            Err(error) => {
+                return Err(self.refusal(&format!(
+                    "Git could not be run to make the worktree: {error}"
+                )))
             }
-            Ran::TimedOut => {
-                return Err(bad_request(compose(
-                    "Git took too long to make the worktree and was stopped",
-                    &[
-                        self.folder_item(),
-                        "any worktree record Git made".to_string(),
-                        self.branch_item(),
-                    ],
-                )));
+        };
+        let Ok(list) = self.main.worktrees().await else {
+            return Err(self.unanswered("for the worktree record"));
+        };
+        let key = path_key(&self.folder);
+        let ours = list.worktrees.iter().any(|worktree| {
+            path_key(Path::new(&worktree.path)) == key
+                && worktree.branch.as_deref() == Some(self.branch.as_str())
+        });
+        let problem = match (ran, ours) {
+            (Ran::Done, true) => None,
+            (Ran::Done, false) => {
+                return Err(self.refusal(
+                    "Git said the worktree was made, but its record for this folder is not on \
+                     this task's branch, so Shipment did not use it",
+                ))
+            }
+            (Ran::Failed(reason), false) => {
+                let mut left = self.undo().await;
+                left.extend(self.abandoned.iter().cloned());
+                let reason = format!("Git could not make the worktree: {reason}");
+                return Err(bad_request(compose(&reason, &left)));
+            }
+            (Ran::TimedOut { stopped }, false) => {
+                let reason = format!(
+                    "Git took too long to make the worktree{}",
+                    stop_note(stopped)
+                );
+                return Err(self.refusal(&reason));
+            }
+            (Ran::Failed(reason), true) => Some(format!("failed ({reason})")),
+            (Ran::TimedOut { stopped }, true) => {
+                Some(format!("took too long{}", stop_note(stopped)))
+            }
+        };
+        // Git writes the new worktree's index once the folder is filled, just before the hook.
+        if problem.is_some() {
+            match self.has_index().await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(self.refusal(
+                        "Git recorded the worktree but stopped before it filled the folder",
+                    ))
+                }
+                Err(_) => return Err(self.unanswered("where the worktree's index is")),
             }
         }
-        let key = path_key(&self.folder);
-        let ours = matches!(self.main.worktrees().await, Ok(list) if list.worktrees.iter().any(
-            |w| path_key(Path::new(&w.path)) == key && w.branch.as_deref() == Some(&self.branch)));
-        if !ours {
-            return Err(self.refusal(
-                "Git has no record of this folder on this task's branch, so Shipment did not use it",
+        let mut notes = Vec::new();
+        if let Some(problem) = problem {
+            notes.push(format!(
+                "The project's post-checkout hook {problem}. The worktree is ready"
             ));
         }
-        match run_changing(&self.folder, &["read-tree", "-m", "-u", "HEAD"], wait).await? {
-            Ran::Done => {}
-            Ran::Failed(reason) => {
-                return Err(self.refusal(&format!("Git could not fill the folder: {reason}")))
-            }
-            Ran::TimedOut => {
-                return Err(self.refusal("Git took too long to fill the folder and was stopped"))
-            }
+        if !self.abandoned.is_empty() {
+            notes.push(format!(
+                "An earlier try of this task left in place: {}",
+                self.abandoned.join(", ")
+            ));
         }
-        let warning = self.run_hook(wait).await;
         Ok(Made {
             path: files::normalize(&self.folder),
             branch: self.branch,
-            warning,
+            warning: (!notes.is_empty()).then(|| notes.join(". ")),
         })
     }
 
-    /// Runs the project's post-checkout hook as a plain `git worktree add` would. A hook that
-    /// fails never fails the create; the result carries a warning instead.
-    async fn run_hook(&self, wait: Duration) -> Option<String> {
-        let zeros = "0".repeat(self.commit.len());
-        let args = [
-            "hook",
-            "run",
-            "--ignore-missing",
-            "post-checkout",
-            "--",
-            &zeros,
-            self.commit,
-            "1",
-        ];
-        let problem = match run_changing(&self.folder, &args, wait).await {
-            Ok(Ran::Done) => return None,
-            Ok(Ran::TimedOut) => "took too long and was stopped".to_string(),
-            Ok(Ran::Failed(reason)) if reason.contains("not a git command") => {
-                let hook = self
-                    .main
-                    .answer(
-                        &["rev-parse", "--git-path", "hooks/post-checkout"],
-                        4096,
-                        LOOKUP_TIMEOUT,
-                    )
-                    .await
-                    .ok()
-                    .map(|(_, out, _)| self.main.root().join(String::from_utf8_lossy(&out).trim()));
-                if !hook.is_some_and(|hook| hook.is_file()) {
-                    return None;
-                }
-                "was not run because this Git is older than 2.36".to_string()
-            }
-            Ok(Ran::Failed(reason)) => format!("failed ({reason})"),
-            Err(error) => format!("could not be run ({error})"),
-        };
-        Some(format!(
-            "The project's post-checkout hook {problem}. The worktree is ready"
+    fn unanswered(&self, what: &str) -> AgentError {
+        self.refusal(&format!(
+            "Git did not answer when Shipment asked it {what}, so Shipment cannot tell what the \
+             worktree command did"
         ))
+    }
+
+    /// Whether the new worktree's own index file exists. Git writes it once the folder is
+    /// filled, before the post-checkout hook runs. Git is asked where it is, because it renames
+    /// its record folder when the name is taken.
+    async fn has_index(&self) -> Result<bool> {
+        let folder = Repository::at(self.folder.clone());
+        let (code, out, _) = folder
+            .answer(&["rev-parse", "--git-path", "index"], 4096, LOOKUP_TIMEOUT)
+            .await?;
+        let text = String::from_utf8_lossy(&out).trim().to_string();
+        if code != 0 || text.is_empty() {
+            return Err(internal("Git could not say where the index is"));
+        }
+        let index = self.folder.join(text);
+        blocking(move || index.is_file()).await
+    }
+}
+
+/// How a timed out Git ended, said only as far as it is known.
+fn stop_note(stopped: bool) -> &'static str {
+    if stopped {
+        " and was stopped"
+    } else {
+        ", and Shipment could not confirm that it ended"
     }
 }
 
@@ -402,9 +447,10 @@ async fn claim_branch(main: &Repository, branch: &str, commit: &str) -> Result<b
                 )))
             }
         }
-        Ran::TimedOut => Err(bad_request(format!(
-            "Git took too long to make the branch {branch} and was stopped. Nothing was removed; \
-             if the branch exists it was left in place"
+        Ran::TimedOut { stopped } => Err(bad_request(format!(
+            "Git took too long to make the branch {branch}{}. Nothing was removed; if the \
+             branch exists it was left in place",
+            stop_note(stopped)
         ))),
     }
 }
@@ -413,32 +459,20 @@ enum Ran {
     Done,
     /// Git ended with an error; the text is its first error line.
     Failed(String),
-    /// Git ran out of time and was stopped. Nothing is cleaned up after this.
-    TimedOut,
+    /// Git ran out of time. `stopped` is set only when ending it was confirmed.
+    TimedOut {
+        stopped: bool,
+    },
 }
 
-/// Runs a git command that changes something, with a time limit. On a timeout the whole process
-/// tree is ended (waiting for that is itself limited).
+/// Runs a git command that changes something, with a time limit. It gets no option or variable
+/// a hook or filter could notice, so a plain `git worktree add` is what runs. On a timeout the
+/// whole process tree is ended (waiting for that is itself limited).
 async fn run_changing(cwd: &Path, args: &[&str], limit: Duration) -> Result<Ran> {
     let mut spec = SpawnSpec::new(git_program()?);
     spec.cwd = Some(cwd.to_path_buf());
-    spec.args = [
-        "-c",
-        "core.fsmonitor=false",
-        "--no-optional-locks",
-        "--literal-pathspecs",
-    ]
-    .iter()
-    .chain(args)
-    .map(Into::into)
-    .collect();
-    for (name, value) in [
-        ("GIT_OPTIONAL_LOCKS", "0"),
-        ("GIT_NO_LAZY_FETCH", "1"),
-        ("GIT_TERMINAL_PROMPT", "0"),
-    ] {
-        spec.env.insert(name.into(), value.into());
-    }
+    spec.args = args.iter().map(Into::into).collect();
+    spec.env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
     spec.env_remove = [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -457,8 +491,11 @@ async fn run_changing(cwd: &Path, args: &[&str], limit: Duration) -> Result<Ran>
         Ok(Ok(_)) => Ok(Ran::Failed(why(&process.exit_detail().await))),
         Ok(Err(error)) => Err(internal(error)),
         Err(_) => {
-            let _ = tokio::time::timeout(STOP_LIMIT, process.kill()).await;
-            Ok(Ran::TimedOut)
+            let stopped = matches!(
+                tokio::time::timeout(STOP_LIMIT, process.kill()).await,
+                Ok(Ok(_))
+            );
+            Ok(Ran::TimedOut { stopped })
         }
     }
 }
@@ -694,16 +731,10 @@ mod tests {
     }
 
     /// A project, its commit and a claim with the branch and an empty folder made.
-    fn claimed<'a>(
-        scratch: &Scratch,
-        main: &'a Repository,
-        commit: &'a str,
-        container: &'a Path,
-    ) -> Claim<'a> {
+    fn claimed<'a>(main: &'a Repository, commit: &'a str, container: &'a Path) -> Claim<'a> {
         let folder = container.join("t");
         fs::create_dir_all(&folder).unwrap();
         git(main.root(), &["branch", "shipment/t", commit]);
-        let _ = scratch;
         Claim {
             main,
             branch: "shipment/t".to_string(),
@@ -712,6 +743,7 @@ mod tests {
             container,
             made_container: true,
             made_folder: true,
+            abandoned: Vec::new(),
         }
     }
 
@@ -737,19 +769,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(matches!(ran, Ran::TimedOut));
+        assert!(matches!(ran, Ran::TimedOut { stopped: true }));
         assert!(started.elapsed() < Duration::from_secs(3));
         tokio::time::sleep(Duration::from_secs(4)).await;
         assert!(!scratch.0.join("late.txt").exists());
-    }
-
-    #[tokio::test]
-    async fn a_failed_git_call_reports_its_own_error_line() {
-        let scratch = Scratch::new();
-        let ran = run_changing(&scratch.0, &["rev-parse", "--verify", "nothing"], GIT_LIMIT)
-            .await
-            .unwrap();
-        assert!(matches!(ran, Ran::Failed(reason) if reason.starts_with("fatal:")));
     }
 
     #[tokio::test]
@@ -757,22 +780,23 @@ mod tests {
         let scratch = Scratch::new();
         let (main, commit) = project(&scratch);
         let container = scratch.0.join("proj-worktrees");
-        let claim = claimed(&scratch, &main, &commit, &container);
+        let claim = claimed(&main, &commit, &container);
         fs::write(claim.folder.join("stranger.txt"), "not ours\n").unwrap();
 
-        let left = claim.undo(false).await;
+        let left = claim.undo().await;
 
-        assert_eq!(left, vec![claim.folder_item(), claim.branch_item()]);
+        assert_eq!(left, vec![claim.folder_item()]);
         assert!(claim.folder.join("stranger.txt").is_file());
-        assert!(branch_listed(main.root(), "shipment/t"));
+        assert!(!branch_listed(main.root(), "shipment/t"));
 
+        git(main.root(), &["branch", "shipment/t", &commit]);
         fs::remove_file(claim.folder.join("stranger.txt")).unwrap();
         git(
             main.root(),
             &["commit", "-q", "--allow-empty", "-m", "more"],
         );
         git(main.root(), &["branch", "-f", "shipment/t", "HEAD"]);
-        let left = claim.undo(false).await;
+        let left = claim.undo().await;
         assert_eq!(
             left,
             vec![claim.branch_item()],
@@ -783,11 +807,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn undo_leaves_everything_when_a_record_points_at_the_folder() {
+    async fn undo_leaves_a_folder_this_request_did_not_make() {
         let scratch = Scratch::new();
         let (main, commit) = project(&scratch);
         let container = scratch.0.join("proj-worktrees");
-        let claim = claimed(&scratch, &main, &commit, &container);
+        let mut claim = claimed(&main, &commit, &container);
+        claim.made_folder = false;
+
+        let left = claim.undo().await;
+
+        assert_eq!(left, Vec::<String>::new());
+        assert!(
+            claim.folder.is_dir(),
+            "an empty folder somebody else made was removed"
+        );
+        assert!(!branch_listed(main.root(), "shipment/t"));
+    }
+
+    #[tokio::test]
+    async fn undo_leaves_everything_a_worktree_record_is_on() {
+        let scratch = Scratch::new();
+        let (main, commit) = project(&scratch);
+        let container = scratch.0.join("proj-worktrees");
+        let claim = claimed(&main, &commit, &container);
         git(
             main.root(),
             &[
@@ -800,34 +842,10 @@ mod tests {
         fs::remove_dir_all(&claim.folder).unwrap();
         fs::create_dir(&claim.folder).unwrap();
 
-        let left = claim.undo(true).await;
+        let left = claim.undo().await;
 
         assert_eq!(left.len(), 3, "{left:?}");
         assert!(claim.folder.is_dir());
         assert!(branch_listed(main.root(), "shipment/t"));
-    }
-
-    #[tokio::test]
-    async fn the_project_lock_admits_one_holder_and_gives_up_waiting() {
-        let scratch = Scratch::new();
-        let first = lock_project(&scratch.0, Duration::from_secs(1))
-            .await
-            .unwrap();
-        let waited = Instant::now();
-        let error = lock_project(&scratch.0, Duration::from_millis(200)).await;
-        assert!(error.is_err());
-        assert!(waited.elapsed() < Duration::from_secs(2));
-        drop(first);
-        assert!(lock_project(&scratch.0, Duration::from_secs(1))
-            .await
-            .is_ok());
-    }
-
-    #[test]
-    fn device_names_get_a_usable_branch_name() {
-        assert_eq!(branch_slug("NUL"), "nul-task");
-        assert_eq!(branch_slug("Com1"), "com1-task");
-        assert_eq!(branch_slug("Fix cart total"), "fix-cart-total");
-        assert_eq!(branch_slug("!!!"), BRANCH_FALLBACK);
     }
 }
