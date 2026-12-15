@@ -16,15 +16,27 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::{mpsc, oneshot},
+};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
+    MaybeTlsStream, WebSocketStream,
+};
 use verre_agent_acp::{AcpAgent, SpawnSpec as AcpSpawnSpec};
 use verre_agent_api::{process::SpawnSpec, Agent, SessionEvent, StartRequest};
 use verre_agent_claude::ClaudeAgent;
 use verre_agent_codex::CodexAgent;
+use verre_core::{home::Home, registry::Registry, server::Server, Core};
 use verre_proto::{ContentBlock, ItemKind};
 
 /// Quotes, backslashes, markup characters, a line break, a tab, accents, CJK and an emoji with a
@@ -51,7 +63,18 @@ fn main() -> ExitCode {
         fake_acp();
         return ExitCode::SUCCESS;
     }
-    let tests: [Test; 4] = [
+    // Any other launch by Shipment must never fall through and run the tests again inside a test.
+    // Only the version question is expected; anything else is recorded as an extra agent process,
+    // which fails the test that counts them.
+    if env::var_os(CAPTURE).is_some() {
+        if args == ["--version"] {
+            println!("1.0.0");
+            return ExitCode::SUCCESS;
+        }
+        record_start();
+        return ExitCode::FAILURE;
+    }
+    let tests: [Test; 6] = [
         (
             "s1b_ac5_claude_adapter_sends_only_user_text",
             claude_adapter_sends_only_user_text,
@@ -63,6 +86,14 @@ fn main() -> ExitCode {
         (
             "s1b_ac5_acp_adapter_sends_only_user_text",
             acp_adapter_sends_only_user_text,
+        ),
+        (
+            "s1b_ac5_core_passes_only_user_text",
+            core_passes_only_user_text,
+        ),
+        (
+            "s1b_ac5_resumed_chat_gets_only_the_new_text",
+            resumed_chat_gets_only_the_new_text,
         ),
         (
             "s1b_ac5_vendor_folders_unchanged_in_scratch_home",
@@ -126,7 +157,12 @@ fn record(kind: &str, value: Value) {
         .append(true)
         .open(path)
         .unwrap();
-    writeln!(file, "{}", json!({"kind": kind, "value": value})).unwrap();
+    writeln!(
+        file,
+        "{}",
+        json!({"kind": kind, "pid": std::process::id(), "value": value})
+    )
+    .unwrap();
 }
 
 fn parent_env() -> BTreeMap<String, String> {
@@ -145,9 +181,34 @@ fn record_start() {
     record("env", json!(parent_env()));
 }
 
-fn read_capture(path: &Path) -> Seen {
-    let mut seen = Seen::default();
+/// One `Seen` per agent process, in start order. Processes that run at the same time write to the
+/// same file, so each record carries the process id.
+fn read_processes(path: &Path) -> Vec<Seen> {
+    let mut order: Vec<u64> = Vec::new();
+    let mut by_pid: BTreeMap<u64, String> = BTreeMap::new();
     for line in fs::read_to_string(path).unwrap().lines() {
+        let row: Value = serde_json::from_str(line).unwrap();
+        let pid = row["pid"].as_u64().unwrap();
+        if !order.contains(&pid) {
+            order.push(pid);
+        }
+        let text = by_pid.entry(pid).or_default();
+        text.push_str(line);
+        text.push('\n');
+    }
+    order
+        .iter()
+        .map(|pid| parse_capture(&by_pid[pid]))
+        .collect()
+}
+
+fn read_capture(path: &Path) -> Seen {
+    parse_capture(&fs::read_to_string(path).unwrap())
+}
+
+fn parse_capture(text: &str) -> Seen {
+    let mut seen = Seen::default();
+    for line in text.lines() {
         let row: Value = serde_json::from_str(line).unwrap();
         let value = row["value"].clone();
         match row["kind"].as_str().unwrap() {
@@ -239,6 +300,37 @@ fn assert_user_text_once(seen: &Seen) {
         !second[0].contains("MARKER-ONE"),
         "the first message was replayed with the second"
     );
+}
+
+/// Across every agent process: each marker reaches the agent exactly once, and a line that carries
+/// one message carries nothing of another (so a resumed chat does not replay old text).
+fn assert_markers_once(processes: &[&Seen], markers: &[&str]) {
+    let lines: Vec<&String> = processes.iter().flat_map(|seen| &seen.lines).collect();
+    for marker in markers {
+        assert_eq!(
+            lines.iter().filter(|line| line.contains(marker)).count(),
+            1,
+            "{marker} must reach an agent exactly once"
+        );
+    }
+    for line in lines {
+        let carried = markers
+            .iter()
+            .filter(|marker| line.contains(*marker))
+            .count();
+        assert!(carried <= 1, "a line carries more than one message: {line}");
+    }
+    for seen in processes {
+        let launch = format!(
+            "{}\n{}",
+            seen.args.join("\n"),
+            seen.env.values().cloned().collect::<Vec<_>>().join("\n")
+        );
+        assert!(
+            !launch.contains("MARKER-"),
+            "user text leaked into the launch"
+        );
+    }
 }
 
 /// A second net that does not depend on field names: no launch argument or added variable may talk
@@ -412,11 +504,13 @@ fn fake_claude() {
             "user" => {
                 turn += 1;
                 emit(row);
-                emit(json!({"type":"assistant","uuid":format!("answer-{turn}"),
-                    "parent_tool_use_id":null,
-                    "message":{"id":format!("message-{turn}"),"content":[{"type":"text","text":"ok"}]}}));
                 emit(
-                    json!({"type":"result","uuid":format!("result-{turn}"),"subtype":"success",
+                    json!({"type":"assistant","uuid":format!("answer-{}-{turn}", std::process::id()),
+                    "parent_tool_use_id":null,
+                    "message":{"id":format!("message-{}-{turn}", std::process::id()),"content":[{"type":"text","text":"ok"}]}}),
+                );
+                emit(
+                    json!({"type":"result","uuid":format!("result-{}-{turn}", std::process::id()),"subtype":"success",
                     "duration_ms":1,"usage":{"input_tokens":1,"output_tokens":1}}),
                 );
             }
@@ -489,35 +583,57 @@ fn claude_adapter_sends_only_user_text() {
         read_capture(&scratch.capture)
     });
 
+    check_claude(&seen, &before, None, &[FIRST, SECOND]);
+    assert_user_text_once(&seen);
+}
+
+/// Everything one Claude process was given. `resume` is the native id when Shipment resumed an
+/// existing chat instead of starting a new one. Returns the session id.
+fn check_claude(
+    seen: &Seen,
+    before: &BTreeMap<String, String>,
+    resume: Option<&str>,
+    texts: &[&str],
+) -> String {
+    // The last allow-list entry is `--session-id`; a resumed chat has `--resume <id>` there.
     let allowed: Vec<&str> = CLAUDE_ARGS.iter().map(|(arg, _)| *arg).collect();
+    let fixed = allowed.len() - 1;
     assert_eq!(
         seen.args.len(),
-        allowed.len() + 1,
+        fixed + 2,
         "an extra or missing launch argument: {:?}",
         seen.args
     );
     assert_eq!(
-        seen.args[..allowed.len()],
-        allowed[..],
+        seen.args[..fixed],
+        allowed[..fixed],
         "the launch arguments are not the allow-list"
     );
     let session_id = seen.args.last().unwrap().clone();
-    assert!(
-        session_id.len() == 36
-            && session_id
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == '-'),
-        "the session id is a generated uuid, got {session_id}"
-    );
+    match resume {
+        None => {
+            assert_eq!(seen.args[fixed], "--session-id");
+            assert!(
+                session_id.len() == 36
+                    && session_id
+                        .chars()
+                        .all(|c| c.is_ascii_hexdigit() || c == '-'),
+                "the session id is a generated uuid, got {session_id}"
+            );
+        }
+        Some(id) => {
+            assert_eq!(seen.args[fixed], "--resume", "native resume call");
+            assert_eq!(session_id, id);
+        }
+    }
 
-    let added = added_env(&before, &seen.env);
-    let names: Vec<String> = added.keys().cloned().collect();
+    let added = added_env(before, &seen.env);
     let mut want: Vec<String> = CLAUDE_ENV
         .iter()
         .map(|(name, _)| name.to_uppercase())
         .collect();
     want.sort();
-    let mut have: Vec<String> = names.iter().map(|name| name.to_uppercase()).collect();
+    let mut have: Vec<String> = added.keys().map(|name| name.to_uppercase()).collect();
     have.sort();
     assert_eq!(
         have, want,
@@ -525,10 +641,10 @@ fn claude_adapter_sends_only_user_text() {
     );
     assert_eq!(added["CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"], "true");
 
-    let rows = rows(&seen);
+    let rows = rows(seen);
     assert_eq!(
         rows.len(),
-        3,
+        1 + texts.len(),
         "unexpected lines on the agent's input: {:#?}",
         seen.lines
     );
@@ -539,7 +655,7 @@ fn claude_adapter_sends_only_user_text() {
     );
     assert_eq!(rows[0]["type"], "control_request");
     assert_eq!(rows[0]["request"], json!({"subtype": "initialize"}));
-    for (row, sent) in rows[1..].iter().zip([FIRST, SECOND]) {
+    for (row, sent) in rows[1..].iter().zip(texts) {
         expect_keys(
             row,
             &[
@@ -561,8 +677,8 @@ fn claude_adapter_sends_only_user_text() {
             "the user's text must arrive byte for byte as the only content"
         );
     }
-    assert_user_text_once(&seen);
     assert_no_injection_words(&seen.args, &added);
+    session_id
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -591,11 +707,12 @@ fn fake_codex() {
             "collaborationMode/list" | "permissionProfile/list" => json!({"data": []}),
             "config/read" => json!({"config": {}}),
             "configRequirements/read" => json!({"requirements": {}}),
-            "thread/start" => json!({"thread": {"id": "thread-1", "status": {"type": "idle"}},
-                "model": "fixture"}),
+            "thread/start" | "thread/resume" => json!({"thread": {"id": "thread-1",
+                "status": {"type": "idle"}}, "model": "fixture"}),
+            "thread/list" => json!({"data": []}),
             "turn/start" => {
                 turns += 1;
-                let turn = format!("turn-{turns}");
+                let turn = format!("turn-{}-{turns}", std::process::id());
                 send(
                     json!({"id": row["id"], "result": {"turn": {"id": turn, "status": "inProgress"}}}),
                 );
@@ -635,10 +752,27 @@ fn codex_allowed(method: &str, params: &Value, cwd: &str, sent: Option<&str>) {
         | "collaborationMode/list"
         | "configRequirements/read"
         | "account/rateLimits/read" => exactly(json!({})),
+        // The Core's status read of the account and the config has empty parameters; the catalog read
+        // for a thread carries the folder.
+        "config/read" if params == &json!({}) => {}
+        "account/read" => exactly(json!({"refreshToken": false})),
         "permissionProfile/list" | "config/read" | "thread/start" => exactly(json!({"cwd": cwd})),
         "turn/start" => exactly(json!({
             "threadId": "thread-1",
             "input": [{"type": "text", "text": sent.unwrap(), "text_elements": []}]
+        })),
+        // The Core lists the agent's own threads to keep its thread list current; no user content.
+        "thread/list" => exactly(json!({
+            "limit": 50,
+            "modelProviders": [],
+            "sourceKinds": ["cli", "vscode", "exec", "appServer", "subAgent", "subAgentReview",
+                "subAgentCompact", "subAgentThreadSpawn", "subAgentOther", "unknown"],
+            "useStateDbOnly": true
+        })),
+        "thread/resume" => exactly(json!({
+            "threadId": "thread-1",
+            "excludeTurns": true,
+            "initialTurnsPage": {"limit": 1, "itemsView": "notLoaded"}
         })),
         "thread/unsubscribe" => exactly(json!({"threadId": "thread-1"})),
         other => panic!("method {other} sent to Codex is not on the allow-list: {params}"),
@@ -655,13 +789,32 @@ fn codex_adapter_sends_only_user_text() {
         read_capture(&scratch.capture)
     });
 
+    check_codex(
+        &seen,
+        &before,
+        &cwd.to_string_lossy(),
+        false,
+        &[FIRST, SECOND],
+    );
+    assert_user_text_once(&seen);
+}
+
+/// Everything one Codex app-server process was given. `resume` is true when Shipment resumed an
+/// existing thread (its own native `thread/resume`) instead of starting one.
+fn check_codex(
+    seen: &Seen,
+    before: &BTreeMap<String, String>,
+    cwd: &str,
+    resume: bool,
+    texts: &[&str],
+) {
     // The adapter puts `app-server` first; Shipment adds no other argument.
     assert_eq!(
         seen.args,
         ["app-server"],
         "launch arguments are not on the allow-list"
     );
-    let added = added_env(&before, &seen.env);
+    let added = added_env(before, &seen.env);
     assert_eq!(
         added
             .keys()
@@ -671,10 +824,9 @@ fn codex_adapter_sends_only_user_text() {
         "variables added to the agent are not on the allow-list: {added:?}"
     );
 
-    let cwd = cwd.to_string_lossy().into_owned();
-    let mut texts = [FIRST, SECOND].into_iter();
+    let mut texts_left = texts.iter();
     let mut methods = Vec::new();
-    for row in rows(&seen) {
+    for row in rows(seen) {
         let method = row["method"]
             .as_str()
             .expect("a request or notification")
@@ -686,40 +838,59 @@ fn codex_adapter_sends_only_user_text() {
         };
         expect_keys(&row, fields, &format!("{method} line"));
         let sent = if method == "turn/start" {
-            texts.next()
+            texts_left.next().copied()
         } else {
             None
         };
-        codex_allowed(&method, &row["params"], &cwd, sent);
-        methods.push(method);
+        codex_allowed(&method, &row["params"], cwd, sent);
+        // The Core repeats its status reads (empty parameters, no user content) whenever it
+        // refreshes the agent's state, so only the first of each is part of the order.
+        let repeat = (method == "config/read" && row["params"] == json!({}))
+            || (method == "configRequirements/read" && methods.contains(&method));
+        if !repeat {
+            methods.push(method);
+        }
     }
     // The quota read (empty parameters, no user content) comes after a turn, when the app server
     // reports usage; its position depends on timing, so it is checked above but not in the order.
-    methods.retain(|method| method != "account/rateLimits/read");
+    // The requirements read has empty parameters and no user content; when it runs depends on whether
+    // the Core asked for the agent's status first. It must happen at least once.
+    assert!(methods
+        .iter()
+        .any(|method| method == "configRequirements/read"));
+    methods.retain(|method| method != "configRequirements/read");
+    methods.retain(|method| {
+        !matches!(
+            method.as_str(),
+            "account/rateLimits/read" | "thread/list" | "account/read"
+        )
+    });
+    let mut expected = vec![
+        "initialize",
+        "initialized",
+        "model/list",
+        "collaborationMode/list",
+        "permissionProfile/list",
+        "config/read",
+        if resume {
+            "thread/resume"
+        } else {
+            "thread/start"
+        },
+    ];
+    expected.extend(texts.iter().map(|_| "turn/start"));
     assert_eq!(
-        methods[..9],
-        [
-            "initialize",
-            "initialized",
-            "model/list",
-            "collaborationMode/list",
-            "permissionProfile/list",
-            "config/read",
-            "configRequirements/read",
-            "thread/start",
-            "turn/start"
-        ],
-        "the start-up conversation changed: {methods:?}"
+        methods[..expected.len()],
+        expected[..],
+        "the conversation changed: {methods:?}"
     );
-    assert_eq!(methods[9], "turn/start", "{methods:?}");
     assert!(
-        methods[10..]
+        methods[expected.len()..]
             .iter()
             .all(|method| method == "thread/unsubscribe"),
         "{methods:?}"
     );
-    assert_eq!(texts.next(), None, "both messages were sent");
-    assert_user_text_once(&seen);
+    assert_eq!(texts_left.next(), None, "every message was sent");
     assert_no_injection_words(&seen.args, &added);
 }
 
@@ -744,7 +915,10 @@ fn fake_acp() {
         }
         let result = match row["method"].as_str().unwrap_or_default() {
             "initialize" => json!({"protocolVersion": 1,
-                "agentCapabilities": {"promptCapabilities": {"image": true}}, "authMethods": []}),
+                "agentCapabilities": {"promptCapabilities": {"image": true},
+                    "loadSession": true, "sessionCapabilities": {"resume": {}}},
+                "authMethods": []}),
+            "session/list" => json!({"sessions": []}),
             "session/new" => json!({"sessionId": "session-1", "configOptions": []}),
             "session/prompt" => json!({"stopReason": "end_turn"}),
             _ => json!({}),
@@ -762,13 +936,26 @@ fn acp_adapter_sends_only_user_text() {
         read_capture(&scratch.capture)
     });
 
+    check_acp(&seen, &before, &cwd, false, &[FIRST, SECOND]);
+    assert_user_text_once(&seen);
+}
+
+/// Everything one ACP agent process was given. `resume` is true when Shipment resumed an existing
+/// session with the protocol's own `session/resume`.
+fn check_acp(
+    seen: &Seen,
+    before: &BTreeMap<String, String>,
+    cwd: &Path,
+    resume: bool,
+    texts: &[&str],
+) {
     // This test passes only `--agent`, so that the fake knows its role. The adapter adds nothing.
     assert_eq!(
         seen.args,
         ["--agent"],
         "launch arguments are not on the allow-list"
     );
-    let added = added_env(&before, &seen.env);
+    let added = added_env(before, &seen.env);
     assert_eq!(
         added
             .keys()
@@ -778,9 +965,9 @@ fn acp_adapter_sends_only_user_text() {
         "variables added to the agent are not on the allow-list: {added:?}"
     );
 
-    let mut texts = [FIRST, SECOND].into_iter();
+    let mut texts_left = texts.iter();
     let mut methods = Vec::new();
-    for row in rows(&seen) {
+    for row in rows(seen) {
         let method = row["method"]
             .as_str()
             .expect("a request or notification")
@@ -814,10 +1001,15 @@ fn acp_adapter_sends_only_user_text() {
                 &json!({"cwd": cwd, "mcpServers": []}),
                 "session/new is not on the allow-list (no MCP server may be offered)"
             ),
+            "session/resume" => assert_eq!(
+                params,
+                &json!({"sessionId": "session-1", "cwd": cwd, "mcpServers": []}),
+                "session/resume is not on the allow-list (no MCP server may be offered)"
+            ),
             "session/prompt" => assert_eq!(
                 params,
                 &json!({"sessionId": "session-1",
-                    "prompt": [{"type": "text", "text": texts.next().unwrap()}]}),
+                    "prompt": [{"type": "text", "text": texts_left.next().unwrap()}]}),
                 "the user's text must arrive byte for byte as the only prompt content"
             ),
             "session/close" => assert_eq!(params, &json!({"sessionId": "session-1"})),
@@ -827,22 +1019,27 @@ fn acp_adapter_sends_only_user_text() {
         }
         methods.push(method);
     }
+    let mut expected = vec![
+        "initialize",
+        if resume {
+            "session/resume"
+        } else {
+            "session/new"
+        },
+    ];
+    expected.extend(texts.iter().map(|_| "session/prompt"));
     assert_eq!(
-        methods[..4],
-        [
-            "initialize",
-            "session/new",
-            "session/prompt",
-            "session/prompt"
-        ],
+        methods[..expected.len()],
+        expected[..],
         "the conversation changed: {methods:?}"
     );
     assert!(
-        methods[4..].iter().all(|method| method == "session/close"),
+        methods[expected.len()..]
+            .iter()
+            .all(|method| method == "session/close"),
         "{methods:?}"
     );
-    assert_eq!(texts.next(), None, "both messages were sent");
-    assert_user_text_once(&seen);
+    assert_eq!(texts_left.next(), None, "every message was sent");
     assert_no_injection_words(&seen.args, &added);
 }
 
@@ -958,6 +1155,22 @@ fn vendor_folders_unchanged_in_scratch_home() {
         )
         .await;
         converse(&acp_agent(&scratch), &cwd).await;
+
+        // The Core as the app runs it on this home: it watches and lists the agents' history
+        // folders, starts a chat for each agent, releases it and resumes it with a new message.
+        let project = project(&scratch);
+        drive_core(
+            &scratch,
+            vec![
+                ("claude", claude_agent(&scratch)),
+                ("codex", codex_agent(&scratch)),
+                ("inject", Arc::new(acp_agent(&scratch)) as Arc<dyn Agent>),
+            ],
+            &project,
+            true,
+            true,
+        )
+        .await;
     });
     let after = snapshot(&scratch.home);
     let (before_vendor, after_vendor) =
@@ -995,4 +1208,296 @@ fn vendor_folders_unchanged_in_scratch_home() {
             path.display()
         );
     }
+}
+
+// ----------------------------------------------------------------------------------------------
+// Through the Core, the way the app does it: a WebSocket request `threads.start`, `threads.send`
+// ----------------------------------------------------------------------------------------------
+
+struct Ws {
+    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    next_id: u64,
+    session: String,
+}
+
+impl Ws {
+    async fn recv(&mut self) -> Value {
+        let frame = tokio::time::timeout(Duration::from_secs(30), self.socket.next())
+            .await
+            .expect("the Core answered")
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(frame.to_text().unwrap()).unwrap()
+    }
+
+    async fn call(&mut self, method: &str, mut params: Value) -> Value {
+        if method == "app.hello" {
+            params["session"] = json!(self.session);
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        let request = json!({"id": id, "method": method, "params": params});
+        self.socket
+            .send(Message::Text(request.to_string().into()))
+            .await
+            .unwrap();
+        loop {
+            let frame = self.recv().await;
+            if frame["id"] == id {
+                assert!(frame["error"].is_null(), "{method}: {frame}");
+                return frame["result"].clone();
+            }
+        }
+    }
+
+    async fn until_completed(&mut self, thread: &str) {
+        loop {
+            let frame = self.recv().await;
+            if frame["event"] == "thread.completed" && frame["data"]["thread"]["id"] == thread {
+                return;
+            }
+        }
+    }
+}
+
+/// A plain HTTP POST of a JSON body; the local sign-in is the only call that needs it.
+async fn post_json(addr: std::net::SocketAddr, path: &str, origin: &str, body: &Value) -> Value {
+    let body = body.to_string();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nConnection: close\r\nHost: {addr}\r\nOrigin: {origin}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut data = Vec::new();
+    socket.read_to_end(&mut data).await.unwrap();
+    let data = String::from_utf8(data).unwrap();
+    let (head, body) = data.split_once("\r\n\r\n").unwrap();
+    assert!(head.contains(" 200 "), "sign-in failed: {head}");
+    serde_json::from_str(body).unwrap()
+}
+
+fn claude_agent(scratch: &Scratch) -> Arc<dyn Agent> {
+    let projects = scratch.home.join(".claude").join("projects");
+    Arc::new(ClaudeAgent::from_spec(
+        Some(spec_with_capture(scratch)),
+        projects,
+    ))
+}
+
+fn codex_agent(scratch: &Scratch) -> Arc<dyn Agent> {
+    Arc::new(CodexAgent::from_spec(Some(spec_with_capture(scratch))))
+}
+
+/// A project folder for the chats, spelled the way the Core spells it.
+fn project(scratch: &Scratch) -> PathBuf {
+    let path = scratch.root.path().join("project");
+    fs::create_dir_all(&path).unwrap();
+    let canonical = path.canonicalize().unwrap();
+    match canonical
+        .to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+    {
+        Some(plain) => PathBuf::from(plain),
+        None => canonical,
+    }
+}
+
+/// Starts a real `Core` on the scratch home with the given agents and drives one chat per agent
+/// through its WebSocket API: `threads.start` with the first message, then (after releasing the
+/// agent process first, if `release` is set) `threads.send` with the second one.
+async fn drive_core(
+    scratch: &Scratch,
+    agents: Vec<(&str, Arc<dyn Agent>)>,
+    cwd: &Path,
+    release: bool,
+    read_history: bool,
+) {
+    let mut registry = Registry::new(agents.iter().map(|(_, agent)| agent.clone())).unwrap();
+    if read_history {
+        registry = registry
+            .watch_history(
+                "claude",
+                vec![scratch.home.join(".claude").join("projects")],
+            )
+            .watch_history("codex", vec![scratch.home.join(".codex")]);
+    }
+    let home = Home::open(scratch.home.join(".verre"), scratch.home.clone()).unwrap();
+    let token = home.local_token();
+    let core = Core::new(home, registry);
+    if read_history {
+        core.refresh_history().await;
+    }
+    let server = Server::bind(core, Some(0)).await.unwrap();
+    let addr = server.address();
+    let (stop, shutdown) = oneshot::channel::<()>();
+    let serving = tokio::spawn(server.serve(async {
+        let _ = shutdown.await;
+    }));
+    let origin = format!("http://{addr}");
+    let auth = post_json(addr, "/api/auth/local", &origin, &json!({"token": token})).await;
+    let mut request = format!("ws://{addr}/api/ws").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("origin", HeaderValue::from_str(&origin).unwrap());
+    let (socket, _) = connect_async(request).await.unwrap();
+    let mut ws = Ws {
+        socket,
+        next_id: 0,
+        session: auth["session"].as_str().unwrap().to_owned(),
+    };
+    ws.call(
+        "app.hello",
+        json!({"clientName": "e2e", "protocolVersion": 1}),
+    )
+    .await;
+    for (agent_id, _) in &agents {
+        let started = ws
+            .call(
+                "threads.start",
+                json!({"agentId": agent_id, "cwd": cwd,
+                    "content": [{"type": "text", "text": FIRST}]}),
+            )
+            .await;
+        let thread = started["thread"]["id"].as_str().unwrap().to_owned();
+        ws.until_completed(&thread).await;
+        if release {
+            ws.call("threads.detach", json!({"threadId": thread, "force": true}))
+                .await;
+        }
+        ws.call(
+            "threads.send",
+            json!({"threadId": thread, "content": [{"type": "text", "text": SECOND}]}),
+        )
+        .await;
+        ws.until_completed(&thread).await;
+        ws.call("threads.detach", json!({"threadId": thread, "force": true}))
+            .await;
+    }
+    let _ = stop.send(());
+    serving.await.unwrap().unwrap();
+    for (_, agent) in &agents {
+        agent.shutdown().await;
+    }
+}
+
+/// Claude Code is also started once to ask it for its options. That process gets no message.
+fn split_probes(all: Vec<Seen>) -> (Vec<Seen>, Vec<Seen>) {
+    all.into_iter().partition(|seen| {
+        seen.args
+            .iter()
+            .any(|arg| arg == "--no-session-persistence")
+    })
+}
+
+/// The options probe: the usual launch plus `--no-session-persistence` (nothing is saved), and
+/// only the initialize request on its input.
+fn check_claude_probe(seen: &Seen, before: &BTreeMap<String, String>) {
+    let fixed = CLAUDE_ARGS.len() - 1;
+    assert_eq!(seen.args.len(), fixed + 3, "{:?}", seen.args);
+    assert_eq!(seen.args[fixed], "--session-id");
+    assert_eq!(seen.args[fixed + 2], "--no-session-persistence");
+    let allowed: Vec<&str> = CLAUDE_ARGS.iter().map(|(arg, _)| *arg).collect();
+    assert_eq!(seen.args[..fixed], allowed[..fixed]);
+    let added = added_env(before, &seen.env);
+    assert_eq!(added.len(), CLAUDE_ENV.len(), "{added:?}");
+    let rows = rows(seen);
+    assert_eq!(rows.len(), 1, "the options probe receives no message");
+    assert_eq!(rows[0]["request"], json!({"subtype": "initialize"}));
+}
+
+fn s1b_core(release: bool) {
+    // Claude
+    let scratch_claude = scratch("core-claude");
+    let before = parent_env();
+    let cwd = project(&scratch_claude);
+    runtime().block_on(drive_core(
+        &scratch_claude,
+        vec![("claude", claude_agent(&scratch_claude))],
+        &cwd,
+        release,
+        false,
+    ));
+    let (probes, processes) = split_probes(read_processes(&scratch_claude.capture));
+    for probe in &probes {
+        check_claude_probe(probe, &before);
+    }
+    let refs: Vec<&Seen> = processes.iter().collect();
+    if release {
+        assert_eq!(processes.len(), 2, "one process to start, one to resume");
+        let id = check_claude(&processes[0], &before, None, &[FIRST]);
+        check_claude(&processes[1], &before, Some(&id), &[SECOND]);
+    } else {
+        assert_eq!(processes.len(), 1);
+        check_claude(&processes[0], &before, None, &[FIRST, SECOND]);
+    }
+    assert_markers_once(&refs, &["MARKER-ONE-5b1f", "MARKER-TWO-9c3d"]);
+
+    // Codex
+    let scratch_codex = scratch("core-codex");
+    let before = parent_env();
+    let cwd = project(&scratch_codex);
+    runtime().block_on(drive_core(
+        &scratch_codex,
+        vec![("codex", codex_agent(&scratch_codex))],
+        &cwd,
+        release,
+        false,
+    ));
+    let processes = read_processes(&scratch_codex.capture);
+    let refs: Vec<&Seen> = processes.iter().collect();
+    let cwd_text = cwd.to_string_lossy();
+    if release {
+        assert_eq!(processes.len(), 2, "one process to start, one to resume");
+        check_codex(&processes[0], &before, &cwd_text, false, &[FIRST]);
+        check_codex(&processes[1], &before, &cwd_text, true, &[SECOND]);
+    } else {
+        assert_eq!(processes.len(), 1);
+        check_codex(&processes[0], &before, &cwd_text, false, &[FIRST, SECOND]);
+    }
+    assert_markers_once(&refs, &["MARKER-ONE-5b1f", "MARKER-TWO-9c3d"]);
+
+    // ACP
+    let scratch_acp = scratch("core-acp");
+    let before = parent_env();
+    let cwd = project(&scratch_acp);
+    runtime().block_on(drive_core(
+        &scratch_acp,
+        vec![(
+            "inject",
+            Arc::new(acp_agent(&scratch_acp)) as Arc<dyn Agent>,
+        )],
+        &cwd,
+        release,
+        false,
+    ));
+    let processes = read_processes(&scratch_acp.capture);
+    let refs: Vec<&Seen> = processes.iter().collect();
+    if release {
+        assert_eq!(processes.len(), 2, "one process to start, one to resume");
+        check_acp(&processes[0], &before, &cwd, false, &[FIRST]);
+        check_acp(&processes[1], &before, &cwd, true, &[SECOND]);
+    } else {
+        assert_eq!(processes.len(), 1);
+        check_acp(&processes[0], &before, &cwd, false, &[FIRST, SECOND]);
+    }
+    assert_markers_once(&refs, &["MARKER-ONE-5b1f", "MARKER-TWO-9c3d"]);
+    if release {
+        // The resumed process was given the new text only.
+        for seen in [&read_processes(&scratch_claude.capture)[1], &processes[1]] {
+            assert!(
+                !seen.lines.iter().any(|line| line.contains("MARKER-ONE")),
+                "old text was replayed to a resumed agent"
+            );
+        }
+    }
+}
+
+fn core_passes_only_user_text() {
+    s1b_core(false);
+}
+
+fn resumed_chat_gets_only_the_new_text() {
+    s1b_core(true);
 }
