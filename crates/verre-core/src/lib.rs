@@ -4,6 +4,7 @@ use verre_agent_api::AgentError;
 use verre_proto::rpc::ErrorCode;
 
 pub mod files;
+pub mod flags;
 mod history;
 pub mod home;
 mod links;

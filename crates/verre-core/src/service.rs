@@ -15,7 +15,7 @@ use verre_agent_api::{AgentError, Result, SessionRecord};
 use verre_proto::{rpc::*, *};
 
 use crate::{
-    bad_request, files,
+    bad_request, files, flags,
     home::{AgentState, Home},
     internal, not_found, now, page_limit, rate_limits,
     registry::Registry,
@@ -405,7 +405,7 @@ impl Core {
         self.broadcast(Arc::new(event));
     }
 
-    pub(crate) fn app_info(&self, remote_client: bool) -> AppInfo {
+    pub fn app_info(&self, remote_client: bool) -> AppInfo {
         AppInfo {
             version: env!("CARGO_PKG_VERSION").into(),
             protocol_version: PROTOCOL_VERSION,
@@ -424,6 +424,7 @@ impl Core {
                 .map(|dir| dir.to_string_lossy().into_owned())
                 .collect(),
             remote_client,
+            dev_flags: flags::enabled_ids(),
         }
     }
 

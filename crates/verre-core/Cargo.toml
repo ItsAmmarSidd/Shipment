@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [features]
 default = []
+dev-flags = []
 claude = ["dep:verre-agent-claude"]
 codex = ["dep:verre-agent-codex", "dep:verre-store-antigravity", "dep:zstd"]
 acp = ["dep:verre-agent-acp", "dep:winreg", "dep:zstd"]

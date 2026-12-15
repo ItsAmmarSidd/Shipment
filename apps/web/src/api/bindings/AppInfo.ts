@@ -17,4 +17,9 @@ quickChatDirs: Array<string>,
 /**
  * This connection comes from another device.
  */
-remoteClient: boolean, };
+remoteClient: boolean, 
+/**
+ * Development-only feature flags that are on. Always empty in release builds; never a
+ * user setting.
+ */
+devFlags: Array<string>, };
