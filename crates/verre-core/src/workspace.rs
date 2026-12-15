@@ -92,6 +92,19 @@ impl Repository {
     }
 
     async fn run(&self, args: &[&str], limit: usize) -> Result<Option<Capture>> {
+        Ok(self
+            .run_status(args, limit, GIT_TIMEOUT)
+            .await?
+            .and_then(|(success, data)| success.then_some(data)))
+    }
+
+    /// Like `run`, but says whether git succeeded instead of folding failure into `None`.
+    async fn run_status(
+        &self,
+        args: &[&str],
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<Option<(bool, Capture)>> {
         let mut cmd = tokio::process::Command::new("git");
         cmd.current_dir(&self.root)
             .args([
@@ -123,13 +136,13 @@ impl Repository {
             Err(error) => return Err(internal(error)),
         };
         let stdout = child.stdout.take().expect("piped git stdout");
-        let (status, data) = tokio::time::timeout(GIT_TIMEOUT, async {
+        let (status, data) = tokio::time::timeout(timeout, async {
             tokio::try_join!(child.wait(), capture_async(stdout, limit))
         })
         .await
         .map_err(|_| internal("Git command timed out"))?
         .map_err(internal)?;
-        Ok(status.success().then_some(data))
+        Ok(Some((status.success(), data)))
     }
 
     async fn disable_filters(&mut self) -> Result<()> {
@@ -298,6 +311,122 @@ impl Repository {
             .await?
             .ok_or_else(|| internal("Could not list Git worktrees"))?;
         Ok(parse_worktrees(&output.data, &self.root))
+    }
+}
+
+const WORKTREE_ADD_TIMEOUT: Duration = Duration::from_secs(120);
+const WORKTREE_SUFFIX_LIMIT: u32 = 1000;
+const BRANCH_PREFIX: &str = "shipment/";
+const BRANCH_FALLBACK: &str = "shipment/task";
+const BRANCH_SLUG_LIMIT: usize = 50;
+
+fn branch_base(title: &str) -> String {
+    let mut slug = String::new();
+    for c in title.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !c.is_alphanumeric() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.truncate(BRANCH_SLUG_LIMIT);
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        BRANCH_FALLBACK.to_string()
+    } else {
+        format!("{BRANCH_PREFIX}{slug}")
+    }
+}
+
+impl Repository {
+    async fn succeeds(&self, args: &[&str]) -> bool {
+        matches!(
+            self.run_status(args, usize::MAX, GIT_TIMEOUT).await,
+            Ok(Some((true, _)))
+        )
+    }
+
+    async fn branch_exists(&self, branch: &str) -> bool {
+        self.succeeds(&[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
+        .await
+    }
+}
+
+/// Creates a new worktree and branch beside the project that contains `cwd`. Leaves nothing
+/// behind when git refuses.
+pub(crate) async fn create_worktree(cwd: &Path, title: &str) -> Result<(PathBuf, String)> {
+    let not_a_project =
+        || bad_request("This folder is not a Git project, so it cannot get a worktree");
+    let Some(found) = Repository::discover(cwd).await? else {
+        return Err(not_a_project());
+    };
+    let listed = found.worktrees().await?;
+    let main_root = PathBuf::from(listed.main_root.ok_or_else(not_a_project)?);
+    let main = Repository {
+        root: main_root.clone(),
+        config: Vec::new(),
+    };
+    let (Some(parent), Some(name)) = (main_root.parent(), main_root.file_name()) else {
+        return Err(bad_request(
+            "This project folder has no parent folder for worktrees",
+        ));
+    };
+    let container = parent.join(format!("{}-worktrees", name.to_string_lossy()));
+    let created_container = !container.exists();
+
+    let mut base = branch_base(title);
+    if !main
+        .succeeds(&["check-ref-format", "--branch", &base])
+        .await
+    {
+        base = BRANCH_FALLBACK.to_string();
+    }
+    let mut chosen = None;
+    for n in 1..=WORKTREE_SUFFIX_LIMIT {
+        let branch = if n == 1 {
+            base.clone()
+        } else {
+            format!("{base}-{n}")
+        };
+        let tail = branch.strip_prefix(BRANCH_PREFIX).unwrap_or(&branch);
+        let folder = container.join(tail);
+        if !folder.exists() && !main.branch_exists(&branch).await {
+            chosen = Some((branch, folder));
+            break;
+        }
+    }
+    let (branch, folder) =
+        chosen.ok_or_else(|| bad_request("Could not find a free branch name for this task"))?;
+
+    let folder_arg = folder.to_string_lossy().into_owned();
+    let added = main
+        .run_status(
+            &["worktree", "add", "-b", &branch, &folder_arg, "HEAD"],
+            usize::MAX,
+            WORKTREE_ADD_TIMEOUT,
+        )
+        .await;
+    if matches!(added, Ok(Some((true, _)))) {
+        return Ok((files::normalize(&folder), branch));
+    }
+    if folder.exists() {
+        let _ = fs::remove_dir_all(&folder);
+    }
+    main.succeeds(&["worktree", "prune"]).await;
+    if main.branch_exists(&branch).await {
+        main.succeeds(&["branch", "-D", &branch]).await;
+    }
+    if created_container {
+        let _ = fs::remove_dir(&container);
+    }
+    match added {
+        Err(error) => Err(error),
+        _ => Err(bad_request("Git could not create the worktree")),
     }
 }
 

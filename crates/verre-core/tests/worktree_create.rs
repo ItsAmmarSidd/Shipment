@@ -110,33 +110,36 @@ fn make_repo(scratch: &Scratch) -> PathBuf {
     project
 }
 
-fn core() -> std::sync::Arc<verre_core::Core> {
+fn core() -> (std::sync::Arc<verre_core::Core>, PathBuf) {
     let root = std::env::temp_dir().join(format!(
         "shipment-p3-core-{}-{}",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::SeqCst)
     ));
-    let home = verre_core::home::Home::open(root.join(".verre"), root).unwrap();
+    let home = verre_core::home::Home::open(root.join(".verre"), root.clone()).unwrap();
     // An empty agent registry: if branch naming needed a model, it could not work here.
     let registry = verre_core::registry::Registry::new(Vec::<
         std::sync::Arc<dyn verre_agent_api::Agent>,
     >::new())
     .unwrap();
-    verre_core::Core::new(home, registry)
+    (verre_core::Core::new(home, registry), root)
 }
 
 fn create(
     cwd: &Path,
     title: &str,
 ) -> verre_agent_api::Result<verre_proto::rpc::WorktreeCreateResult> {
-    let core = core();
-    tokio::runtime::Runtime::new().unwrap().block_on(async {
+    let (core, root) = core();
+    let result = tokio::runtime::Runtime::new().unwrap().block_on(async {
         core.create_worktree(WorktreeCreateParams {
             cwd: cwd.to_string_lossy().into_owned(),
             title: title.to_string(),
         })
         .await
-    })
+    });
+    drop(core);
+    let _ = fs::remove_dir_all(root);
+    result
 }
 
 fn same_path(a: &str, b: &Path) -> bool {
@@ -272,4 +275,23 @@ fn s4a_ac1_cwd_inside_subfolder_uses_project_root() {
     assert!(Path::new(&made.path).join("hello.txt").is_file());
     assert!(!project.join("src").join("proj-worktrees").exists());
     assert_eq!(git(&project, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn s4a_ac4_git_failure_leaves_nothing_behind() {
+    let scratch = Scratch::new();
+    let project = scratch.project();
+    fs::create_dir_all(&project).unwrap();
+    git(&project, &["init", "--quiet", "--initial-branch=main"]);
+
+    // No commit yet, so `git worktree add ... HEAD` fails after the names are chosen.
+    let error = create(&project, "Fix cart total").expect_err("an empty repository is refused");
+
+    assert!(!error.to_string().is_empty());
+    assert!(
+        !scratch.worktrees().exists(),
+        "the worktrees folder must not be left behind"
+    );
+    let branches = git(&project, &["branch", "--list", "shipment/*"]);
+    assert!(branches.trim().is_empty(), "left a branch: {branches}");
 }
