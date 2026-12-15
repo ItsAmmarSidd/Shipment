@@ -38,7 +38,9 @@ const NOT_A_PROJECT: &str = "This folder is not a Git project, so it cannot get 
 const RECORD: &str = "its worktree record";
 const OUTER_FOLDER: &str = "shipment-worktrees";
 /// How often a folder that vanished between two steps is made again.
-const REMAKE_LIMIT: u32 = 5;
+const REMAKE_LIMIT: u32 = 8;
+/// A folder Windows is still deleting answers "permission denied" or "not found" for a moment.
+const SETTLE_PAUSE: Duration = Duration::from_millis(10);
 
 /// A limit in milliseconds from `var`, but only in builds with debug assertions (the tests).
 fn limit(default: Duration, var: &str) -> Duration {
@@ -363,15 +365,21 @@ impl Claim<'_> {
             (Ran::Failed(exit), false) => {
                 let mut left = self.undo().await;
                 left.extend(self.abandoned.iter().cloned());
-                let reason = format!("Git could not make the worktree: {}", exit.git_reason());
+                let reason = format!(
+                    "Git could not make the worktree: {}",
+                    exit.git_reason(&self.branch)
+                );
                 return Err(bad_request(compose(&reason, &left)));
             }
             (Ran::TimedOut { stopped }, false) => {
                 return Err(self.refusal(&took_too_long(stopped)));
             }
             (Ran::Failed(exit), true) => Some(Late {
-                git: format!("Git could not make the worktree: {}", exit.git_reason()),
-                hook: format!("failed ({})", exit.hook_reason()),
+                git: format!(
+                    "Git could not make the worktree: {}",
+                    exit.git_reason(&self.branch)
+                ),
+                hook: format!("failed ({})", exit.hook_reason(&self.branch)),
             }),
             (Ran::TimedOut { stopped }, true) => Some(Late {
                 git: took_too_long(stopped),
@@ -412,7 +420,8 @@ impl Claim<'_> {
         if let Some(lock) = lock {
             note.push_str(&format!(
                 ". The hook left the file {} behind, and Git commands in this folder will fail \
-                 until that file is removed. Shipment did not remove it",
+                 until that file is removed, which is safe only once Git has ended. Shipment did \
+                 not remove it",
                 lock.display()
             ));
         }
@@ -512,7 +521,7 @@ async fn claim_branch(main: &Repository, branch: &str, commit: &str) -> Result<b
             } else {
                 Err(bad_request(format!(
                     "Git could not make the branch {branch}: {}",
-                    exit.git_reason()
+                    exit.git_reason(branch)
                 )))
             }
         }
@@ -538,13 +547,25 @@ enum Ran {
 struct Exit {
     status: String,
     lines: Vec<String>,
+    /// The first line Git printed, known only when `exit_detail` kept everything that was printed.
+    first: Option<String>,
 }
+
+/// `Process::exit_detail` keeps this many of the last lines.
+const DETAIL_LINES: usize = 8;
 
 impl Exit {
     /// `Process::exit_detail` gives " (status)" on its first line, then the output lines.
     fn new(status: std::process::ExitStatus, detail: &str) -> Self {
+        let raw: Vec<&str> = detail.lines().skip(1).collect();
+        let first = raw
+            .first()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty() && raw.len() < DETAIL_LINES)
+            .map(String::from);
         Self {
             status: status.to_string(),
+            first,
             lines: detail
                 .lines()
                 .skip(1)
@@ -557,12 +578,8 @@ impl Exit {
 
     /// Git's own reason: its first `fatal:` or `error:` line, else its first line that is not a
     /// hint or a progress line, else the exit status.
-    fn git_reason(&self) -> String {
-        let said = || {
-            self.lines
-                .iter()
-                .filter(|line| !line.starts_with("hint:") && !is_progress(line))
-        };
+    fn git_reason(&self, branch: &str) -> String {
+        let said = || self.said(branch).filter(|line| !line.starts_with("hint:"));
         said()
             .find(|line| line.starts_with("fatal:") || line.starts_with("error:"))
             .or_else(|| said().next())
@@ -572,12 +589,24 @@ impl Exit {
 
     /// The hook's own last line, which is the last one that is not Git's progress line, or the
     /// exit status when the hook said nothing.
-    fn hook_reason(&self) -> String {
+    fn hook_reason(&self, branch: &str) -> String {
+        self.said(branch).last().unwrap_or(&self.status).clone()
+    }
+
+    /// What was printed without Git's own progress lines. Git's first line, in any language,
+    /// holds the branch in quotes; only that very first line counts as progress, because a
+    /// later line that names the branch is the hook's own.
+    fn said<'a>(&'a self, branch: &str) -> impl Iterator<Item = &'a String> {
+        let quoted = format!("'{branch}'");
+        let skip = usize::from(
+            self.first
+                .as_ref()
+                .is_some_and(|first| first.contains(&quoted) && self.lines.first() == Some(first)),
+        );
         self.lines
             .iter()
-            .rfind(|line| !is_progress(line))
-            .unwrap_or(&self.status)
-            .clone()
+            .skip(skip)
+            .filter(|line| !is_progress(line))
     }
 }
 
@@ -757,7 +786,16 @@ async fn check_folders(folders: &[&Path]) -> Result<()> {
     blocking(move || {
         for folder in &folders {
             match fs::metadata(folder) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if fs::symlink_metadata(folder).is_ok() {
+                        return Err(bad_request(format!(
+                            "{} is a link to a folder that cannot be found, so Shipment cannot keep \
+                             worktrees there",
+                            folder.display()
+                        )));
+                    }
+                    break;
+                }
                 Err(error) => {
                     return Err(bad_request(format!(
                         "Shipment could not look at {}: {error}",
@@ -793,26 +831,49 @@ fn is_a_file(path: &Path) -> String {
 /// it again.
 fn make_levels(levels: &[PathBuf; 3]) -> ([bool; 3], Option<(PathBuf, Option<io::Error>)>) {
     let mut made = [false; 3];
-    let (mut at, mut remakes) = (0, 0);
+    let (mut at, mut tries) = (0, 0);
     while at < levels.len() {
-        match fs::create_dir(&levels[at]) {
+        let path = &levels[at];
+        let mut retry = false;
+        match fs::create_dir(path) {
             Ok(()) => made[at] = true,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 made[at] = false;
-                let folder = fs::metadata(&levels[at]).is_ok_and(|meta| meta.is_dir());
-                if !folder && at < 2 {
-                    return (made, Some((levels[at].clone(), None)));
+                match fs::metadata(path) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) if at == 2 => {}
+                    Ok(_) => return (made, Some((path.clone(), None))),
+                    Err(_) if tries < REMAKE_LIMIT => retry = true,
+                    Err(_) if fs::symlink_metadata(path).is_ok() => {
+                        let broken = io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "it is a link to a folder that cannot be found",
+                        );
+                        return (made, Some((path.clone(), Some(broken))));
+                    }
+                    Err(error) => return (made, Some((path.clone(), Some(error)))),
                 }
             }
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound && at > 0 && remakes < REMAKE_LIMIT =>
-            {
-                remakes += 1;
+            Err(error) if error.kind() == io::ErrorKind::NotFound && at > 0 => {
+                if tries >= REMAKE_LIMIT {
+                    return (made, Some((path.clone(), Some(error))));
+                }
+                tries += 1;
                 made[at - 1] = false;
                 at -= 1;
                 continue;
             }
-            Err(error) => return (made, Some((levels[at].clone(), Some(error)))),
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied && tries < REMAKE_LIMIT =>
+            {
+                retry = true;
+            }
+            Err(error) => return (made, Some((path.clone(), Some(error)))),
+        }
+        if retry {
+            tries += 1;
+            std::thread::sleep(SETTLE_PAUSE);
+            continue;
         }
         at += 1;
     }
