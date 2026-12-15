@@ -18,6 +18,25 @@ permissions:
   contents: read
 
 jobs:
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Scan tracked files for credentials
+        run: node .github/scripts/secret-scan.mjs
+
+  # Format, lint, tests and web checks share one job per OS as separate named steps, so the
+  # expensive Rust build is done once per OS instead of once per check.
   check:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -39,6 +58,9 @@ jobs:
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Format (cargo fmt)
+        run: cargo fmt --all --check
 
       - name: Install Tauri system dependencies (Ubuntu)
         if: runner.os == 'Linux'
@@ -64,22 +86,19 @@ jobs:
       - name: Install web dependencies
         run: pnpm --dir apps/web install --frozen-lockfile
 
-      - name: Typecheck web
+      - name: Web typecheck
         run: pnpm --dir apps/web typecheck
 
-      - name: Check web i18n
+      - name: Web translation check
         run: pnpm --dir apps/web check:i18n
 
-      - name: Build web
+      - name: Web build
         run: pnpm --dir apps/web build
 
-      - name: Check Rust formatting
-        run: cargo fmt --all --check
-
-      - name: Clippy
+      - name: Lint (clippy, warnings are errors)
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
-      - name: Test
+      - name: Rust tests
         run: cargo test --locked --workspace --all-features
 
       - name: Test production chat and HTTPS remote access in Edge
