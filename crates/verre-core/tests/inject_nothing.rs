@@ -5,12 +5,33 @@
 //! allow-list. A new argument, variable, field or message makes a test fail until a person has looked
 //! at it and written it into the list with a reason.
 //!
+//! What is covered: the three adapters on their own; the Core as the app drives it (start a chat,
+//! second message, release the agent, resume with a new message); the options a user picks (model,
+//! mode, thinking level) at start and again after a resume; the exact launch of every built-in agent
+//! preset as `Registry::from_settings` builds it; the project folder (planted CLAUDE.md, AGENTS.md,
+//! .mcp.json and similar files must stay byte for byte and keep their times); the agents' own
+//! folders in a scratch home.
+//!
+//! What is NOT covered (each could still inject something and needs its own test later):
+//! - restart of the app on the same home (the stand-ins write no history, so a second Core has no
+//!   thread to resume);
+//! - a message sent in the middle of a turn, queued messages, fork, "edit from here", rewind;
+//! - images and files in a message, and `@` mentions;
+//! - side questions and slash commands;
+//! - special cases of single presets beyond their launch (Kiro permission presets, Devin and
+//!   Antigravity history readers, quota commands, custom ACP agents from settings);
+//! - the agents' own SQLite and database files;
+//! - text built in the web screen before it reaches the Core (the Core is driven with the text as the
+//!   screen would send it, so a prefix added by the screen itself is not seen here);
+//! - live agents: all agents here are stand-ins, so what a real agent does with its own config files
+//!   is outside this test.
+//!
 //! The test binary is its own fake agent, as in the adapter crates. It has no libtest harness, so it
 //! does its own name filter: `cargo test -p verre-core --all-features --test inject_nothing -- <name>`.
 //! It needs the `claude`, `codex` and `acp` features; CI builds with `--all-features`.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     env, fs,
     io::{BufRead, Write},
     panic::{catch_unwind, AssertUnwindSafe},
@@ -48,8 +69,34 @@ const CAPTURE: &str = "INJECT_NOTHING_CAPTURE";
 
 type Test = (&'static str, fn());
 
+/// The name this process was started under, without folder or extension, in lower case.
+fn program_name() -> String {
+    env::args()
+        .next()
+        .and_then(|program| {
+            Path::new(&program)
+                .file_stem()
+                .map(|name| name.to_string_lossy().to_lowercase())
+        })
+        .unwrap_or_default()
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    // Started under an agent's own program name from the scratch PATH (the launch test): the name
+    // says which agent to play, because the arguments are what that test is checking.
+    if env::var_os(CAPTURE).is_some() && !program_name().starts_with("inject_nothing") {
+        if args == ["--version"] {
+            println!("1.0.0");
+            return ExitCode::SUCCESS;
+        }
+        match program_name().as_str() {
+            "claude" => fake_claude(),
+            "codex" => fake_codex(),
+            _ => fake_acp(),
+        }
+        return ExitCode::SUCCESS;
+    }
     // The same executable plays all three agents.
     if args.first().is_some_and(|arg| arg == "-p") {
         fake_claude();
@@ -74,7 +121,7 @@ fn main() -> ExitCode {
         record_start();
         return ExitCode::FAILURE;
     }
-    let tests: [Test; 6] = [
+    let tests: [Test; 8] = [
         (
             "s1b_ac5_claude_adapter_sends_only_user_text",
             claude_adapter_sends_only_user_text,
@@ -94,6 +141,14 @@ fn main() -> ExitCode {
         (
             "s1b_ac5_resumed_chat_gets_only_the_new_text",
             resumed_chat_gets_only_the_new_text,
+        ),
+        (
+            "s1b_ac5_picked_options_reach_the_agent_only_as_its_own_switches",
+            picked_options_reach_the_agent_only_as_its_own_switches,
+        ),
+        (
+            "s1b_ac5_every_built_in_agent_has_the_approved_launch",
+            every_built_in_agent_has_the_approved_launch,
         ),
         (
             "s1b_ac5_vendor_folders_unchanged_in_scratch_home",
@@ -157,12 +212,12 @@ fn record(kind: &str, value: Value) {
         .append(true)
         .open(path)
         .unwrap();
-    writeln!(
-        file,
-        "{}",
+    // One string, one write: processes that run at the same time never mix their lines.
+    let line = format!(
+        "{}\n",
         json!({"kind": kind, "pid": std::process::id(), "value": value})
-    )
-    .unwrap();
+    );
+    file.write_all(line.as_bytes()).unwrap();
 }
 
 fn parent_env() -> BTreeMap<String, String> {
@@ -268,6 +323,58 @@ fn added_env(
         .into_iter()
         .filter(|(name, value)| parent.get(name) != Some(value))
         .collect()
+}
+
+/// What differs between the runs a check looks at.
+#[derive(Clone, Copy)]
+struct Flags {
+    /// The capture variable was added by the agent spec (the adapter tests and the Core tests). The
+    /// launch test sets it in its own environment, so there it is not an addition.
+    capture_added: bool,
+    /// The run was started with the options of `picked_options()` (model, mode, thinking level).
+    picked: bool,
+}
+
+const PLAIN: Flags = Flags {
+    capture_added: true,
+    picked: false,
+};
+
+/// The variables Shipment added for the agent: names and values, nothing more and nothing less.
+/// A value of `None` is not compared (the capture path differs on every run).
+fn assert_added_env(
+    added: &BTreeMap<String, String>,
+    expected: &[(&str, Option<&str>)],
+    flags: Flags,
+) {
+    let fold = |name: &str| {
+        if cfg!(windows) {
+            name.to_uppercase()
+        } else {
+            name.to_owned()
+        }
+    };
+    let mut want: BTreeMap<String, Option<&str>> = expected
+        .iter()
+        .map(|(name, value)| (fold(name), *value))
+        .collect();
+    if flags.capture_added {
+        want.insert(fold(CAPTURE), None);
+    }
+    let have: BTreeMap<String, &str> = added
+        .iter()
+        .map(|(name, value)| (fold(name), value.as_str()))
+        .collect();
+    assert_eq!(
+        have.keys().collect::<Vec<_>>(),
+        want.keys().collect::<Vec<_>>(),
+        "variables added to the agent are not on the allow-list: {added:?}"
+    );
+    for (name, value) in &want {
+        if let Some(value) = value {
+            assert_eq!(have[name], *value, "value of the added variable {name}");
+        }
+    }
 }
 
 /// Each user message is in the agent's input exactly once, in no argument or variable, and nothing of
@@ -564,13 +671,24 @@ const CLAUDE_ARGS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Variables Shipment adds for Claude Code, with the reason.
-const CLAUDE_ENV: &[(&str, &str)] = &[
-    (
-        "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING",
-        "FILE-CHECKPOINTING switch so that rewinding files works; not content",
-    ),
-    (CAPTURE, "set by this test to name the capture file"),
+/// Variables Shipment adds for Claude Code: name, value, reason. (The capture variable that the tests
+/// add themselves is added by `assert_added_env`.)
+const CLAUDE_ENV: &[(&str, Option<&str>, &str)] = &[(
+    "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING",
+    Some("true"),
+    "FILE-CHECKPOINTING switch so that rewinding files works; not content",
+)];
+
+/// The arguments Shipment appends after the session id when the user picked options, in the order
+/// it appends them (the options are kept in a map sorted by name: effort, mode, model). Written by
+/// hand from the Claude Code switches; the values are the ones `picked_options()` returns.
+const CLAUDE_PICKED_ARGS: [&str; 6] = [
+    "--effort",
+    "high",
+    "--permission-mode",
+    "plan",
+    "--model",
+    "sonnet",
 ];
 
 fn claude_adapter_sends_only_user_text() {
@@ -583,7 +701,7 @@ fn claude_adapter_sends_only_user_text() {
         read_capture(&scratch.capture)
     });
 
-    check_claude(&seen, &before, None, &[FIRST, SECOND]);
+    check_claude(&seen, &before, PLAIN, None, &[FIRST, SECOND]);
     assert_user_text_once(&seen);
 }
 
@@ -592,15 +710,21 @@ fn claude_adapter_sends_only_user_text() {
 fn check_claude(
     seen: &Seen,
     before: &BTreeMap<String, String>,
+    flags: Flags,
     resume: Option<&str>,
     texts: &[&str],
 ) -> String {
     // The last allow-list entry is `--session-id`; a resumed chat has `--resume <id>` there.
     let allowed: Vec<&str> = CLAUDE_ARGS.iter().map(|(arg, _)| *arg).collect();
     let fixed = allowed.len() - 1;
+    let picked = if flags.picked {
+        CLAUDE_PICKED_ARGS.len()
+    } else {
+        0
+    };
     assert_eq!(
         seen.args.len(),
-        fixed + 2,
+        fixed + 2 + picked,
         "an extra or missing launch argument: {:?}",
         seen.args
     );
@@ -609,7 +733,14 @@ fn check_claude(
         allowed[..fixed],
         "the launch arguments are not the allow-list"
     );
-    let session_id = seen.args.last().unwrap().clone();
+    if flags.picked {
+        assert_eq!(
+            seen.args[fixed + 2..],
+            CLAUDE_PICKED_ARGS,
+            "the picked options are not the only addition"
+        );
+    }
+    let session_id = seen.args[fixed + 1].clone();
     match resume {
         None => {
             assert_eq!(seen.args[fixed], "--session-id");
@@ -628,18 +759,11 @@ fn check_claude(
     }
 
     let added = added_env(before, &seen.env);
-    let mut want: Vec<String> = CLAUDE_ENV
+    let want: Vec<(&str, Option<&str>)> = CLAUDE_ENV
         .iter()
-        .map(|(name, _)| name.to_uppercase())
+        .map(|(name, value, _)| (*name, *value))
         .collect();
-    want.sort();
-    let mut have: Vec<String> = added.keys().map(|name| name.to_uppercase()).collect();
-    have.sort();
-    assert_eq!(
-        have, want,
-        "variables added to the agent are not the allow-list: {added:?}"
-    );
-    assert_eq!(added["CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"], "true");
+    assert_added_env(&added, &want, flags);
 
     let rows = rows(seen);
     assert_eq!(
@@ -702,9 +826,16 @@ fn fake_codex() {
         }
         let result = match row["method"].as_str().unwrap_or_default() {
             "initialize" => json!({"userAgent": "verre/0.169.0 (Test) fake"}),
-            "model/list" => json!({"data": [{"id": "fixture", "model": "fixture",
-                "displayName": "Fixture", "isDefault": true}]}),
-            "collaborationMode/list" | "permissionProfile/list" => json!({"data": []}),
+            "model/list" => json!({"data": [
+                {"id": "fixture", "model": "fixture", "displayName": "Fixture", "isDefault": true,
+                    "defaultReasoningEffort": "low", "supportedReasoningEfforts":
+                    [{"reasoningEffort": "low"}, {"reasoningEffort": "high"}]},
+                {"id": "fixture-b", "model": "fixture-b", "displayName": "Fixture B",
+                    "defaultReasoningEffort": "low", "supportedReasoningEfforts":
+                    [{"reasoningEffort": "low"}, {"reasoningEffort": "high"}]}]}),
+            "collaborationMode/list" => json!({"data": [
+                {"name": "Default", "mode": "default"}, {"name": "Plan", "mode": "plan"}]}),
+            "permissionProfile/list" => json!({"data": []}),
             "config/read" => json!({"config": {}}),
             "configRequirements/read" => json!({"requirements": {}}),
             "thread/start" | "thread/resume" => json!({"thread": {"id": "thread-1",
@@ -729,7 +860,10 @@ fn fake_codex() {
 }
 
 /// What Shipment may say to the Codex app server, per method, with the exact parameters.
-fn codex_allowed(method: &str, params: &Value, cwd: &str, sent: Option<&str>) {
+/// `picked_first` is true for the first start and first turn of a run that was started with the
+/// options of `picked_options()`: the model goes into `thread/start`, and the effort and the
+/// collaboration mode (with the model and effort, nothing else) into `turn/start`.
+fn codex_allowed(method: &str, params: &Value, cwd: &str, sent: Option<&str>, picked_first: bool) {
     let exactly = |expected: Value| {
         assert_eq!(
             params, &expected,
@@ -739,12 +873,11 @@ fn codex_allowed(method: &str, params: &Value, cwd: &str, sent: Option<&str>) {
     match method {
         "initialize" => {
             expect_keys(params, &["clientInfo", "capabilities"], "initialize params");
-            expect_keys(
-                &params["clientInfo"],
-                &["name", "title", "version"],
-                "clientInfo",
+            assert_eq!(
+                params["clientInfo"],
+                json!({"name": "verre", "title": "Verre", "version": env!("CARGO_PKG_VERSION")}),
+                "clientInfo is not on the allow-list"
             );
-            assert_eq!(params["clientInfo"]["name"], "verre");
             assert_eq!(params["capabilities"], json!({"experimentalApi": true}));
         }
         "initialized" => assert!(params.is_null(), "initialized carries no parameters"),
@@ -756,7 +889,16 @@ fn codex_allowed(method: &str, params: &Value, cwd: &str, sent: Option<&str>) {
         // for a thread carries the folder.
         "config/read" if params == &json!({}) => {}
         "account/read" => exactly(json!({"refreshToken": false})),
-        "permissionProfile/list" | "config/read" | "thread/start" => exactly(json!({"cwd": cwd})),
+        "permissionProfile/list" | "config/read" => exactly(json!({"cwd": cwd})),
+        "thread/start" if picked_first => exactly(json!({"cwd": cwd, "model": "fixture-b"})),
+        "thread/start" => exactly(json!({"cwd": cwd})),
+        "turn/start" if picked_first => exactly(json!({
+            "threadId": "thread-1",
+            "input": [{"type": "text", "text": sent.unwrap(), "text_elements": []}],
+            "effort": "high",
+            "collaborationMode": {"mode": "plan",
+                "settings": {"model": "fixture-b", "reasoning_effort": "high"}}
+        })),
         "turn/start" => exactly(json!({
             "threadId": "thread-1",
             "input": [{"type": "text", "text": sent.unwrap(), "text_elements": []}]
@@ -779,6 +921,17 @@ fn codex_allowed(method: &str, params: &Value, cwd: &str, sent: Option<&str>) {
     }
 }
 
+/// What Shipment sends to a resumed Codex thread to put the picked options back, in order (model
+/// first, then mode, then the rest, as the Core does it).
+fn codex_picked_updates() -> [Value; 3] {
+    [
+        json!({"threadId": "thread-1", "model": "fixture-b"}),
+        json!({"threadId": "thread-1",
+            "collaborationMode": {"mode": "plan", "settings": {"model": "fixture-b"}}}),
+        json!({"threadId": "thread-1", "effort": "high"}),
+    ]
+}
+
 fn codex_adapter_sends_only_user_text() {
     let scratch = scratch("codex");
     let before = parent_env();
@@ -792,6 +945,7 @@ fn codex_adapter_sends_only_user_text() {
     check_codex(
         &seen,
         &before,
+        PLAIN,
         &cwd.to_string_lossy(),
         false,
         &[FIRST, SECOND],
@@ -804,6 +958,7 @@ fn codex_adapter_sends_only_user_text() {
 fn check_codex(
     seen: &Seen,
     before: &BTreeMap<String, String>,
+    flags: Flags,
     cwd: &str,
     resume: bool,
     texts: &[&str],
@@ -815,15 +970,11 @@ fn check_codex(
         "launch arguments are not on the allow-list"
     );
     let added = added_env(before, &seen.env);
-    assert_eq!(
-        added
-            .keys()
-            .map(|name| name.to_uppercase())
-            .collect::<Vec<_>>(),
-        [CAPTURE],
-        "variables added to the agent are not on the allow-list: {added:?}"
-    );
+    assert_added_env(&added, &[], flags);
 
+    let updates = codex_picked_updates();
+    let mut updates_seen = 0;
+    let mut turns_seen = 0;
     let mut texts_left = texts.iter();
     let mut methods = Vec::new();
     for row in rows(seen) {
@@ -842,7 +993,28 @@ fn check_codex(
         } else {
             None
         };
-        codex_allowed(&method, &row["params"], cwd, sent);
+        if method == "thread/settings/update" {
+            // Only a resumed thread gets its picked options back, one call each, in this order.
+            assert!(
+                flags.picked && resume && updates_seen < updates.len(),
+                "unexpected thread/settings/update: {}",
+                row["params"]
+            );
+            assert_eq!(
+                row["params"], updates[updates_seen],
+                "thread/settings/update is not on the allow-list"
+            );
+            updates_seen += 1;
+        } else {
+            let first_turn = method == "turn/start" && turns_seen == 0;
+            if method == "turn/start" {
+                turns_seen += 1;
+            }
+            let picked_first = flags.picked
+                && !resume
+                && (method == "thread/start" || (method == "turn/start" && first_turn));
+            codex_allowed(&method, &row["params"], cwd, sent, picked_first);
+        }
         // The Core repeats its status reads (empty parameters, no user content) whenever it
         // refreshes the agent's state, so only the first of each is part of the order.
         let repeat = (method == "config/read" && row["params"] == json!({}))
@@ -878,6 +1050,9 @@ fn check_codex(
             "thread/start"
         },
     ];
+    if flags.picked && resume {
+        expected.extend(updates.iter().map(|_| "thread/settings/update"));
+    }
     expected.extend(texts.iter().map(|_| "turn/start"));
     assert_eq!(
         methods[..expected.len()],
@@ -897,6 +1072,29 @@ fn check_codex(
 // ----------------------------------------------------------------------------------------------
 // ACP
 // ----------------------------------------------------------------------------------------------
+
+/// The options this stand-in offers, all at their defaults: a model, a mode and a thinking level.
+fn acp_options() -> Value {
+    json!([
+        {"id": "model", "name": "Model", "category": "model", "currentValue": "m1",
+            "options": [{"value": "m1", "name": "M1"}, {"value": "m2", "name": "M2"}]},
+        {"id": "mode", "name": "Mode", "category": "mode", "currentValue": "default",
+            "options": [{"value": "default", "name": "Default"}, {"value": "plan", "name": "Plan"}]},
+        {"id": "thought_level", "name": "Thinking", "category": "thought_level",
+            "currentValue": "low",
+            "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]}
+    ])
+}
+
+/// What Shipment sends to put the picked options on an ACP session, in order: model first, then
+/// mode, then the rest. Written by hand; the values are the ones `picked_options()` returns.
+fn acp_picked_calls() -> [Value; 3] {
+    [
+        json!({"sessionId": "session-1", "configId": "model", "value": "m2"}),
+        json!({"sessionId": "session-1", "configId": "mode", "value": "plan"}),
+        json!({"sessionId": "session-1", "configId": "thought_level", "value": "high"}),
+    ]
+}
 
 fn fake_acp() {
     record_start();
@@ -919,7 +1117,8 @@ fn fake_acp() {
                     "loadSession": true, "sessionCapabilities": {"resume": {}}},
                 "authMethods": []}),
             "session/list" => json!({"sessions": []}),
-            "session/new" => json!({"sessionId": "session-1", "configOptions": []}),
+            "session/new" => json!({"sessionId": "session-1", "configOptions": acp_options()}),
+            "session/resume" => json!({"configOptions": acp_options()}),
             "session/prompt" => json!({"stopReason": "end_turn"}),
             _ => json!({}),
         };
@@ -936,34 +1135,50 @@ fn acp_adapter_sends_only_user_text() {
         read_capture(&scratch.capture)
     });
 
-    check_acp(&seen, &before, &cwd, false, &[FIRST, SECOND]);
+    check_acp(
+        &seen,
+        &before,
+        PLAIN,
+        &cwd,
+        false,
+        &[FIRST, SECOND],
+        &ACP_DIRECT,
+    );
     assert_user_text_once(&seen);
 }
+
+/// How an ACP agent must be launched: the arguments after the program, and the variables added to
+/// its environment (name and value).
+struct AcpLaunch<'a> {
+    args: &'a [&'a str],
+    env: &'a [(&'a str, Option<&'a str>)],
+}
+
+/// The adapter tests pass only `--agent`, so that the stand-in knows its role.
+const ACP_DIRECT: AcpLaunch = AcpLaunch {
+    args: &["--agent"],
+    env: &[],
+};
 
 /// Everything one ACP agent process was given. `resume` is true when Shipment resumed an existing
 /// session with the protocol's own `session/resume`.
 fn check_acp(
     seen: &Seen,
     before: &BTreeMap<String, String>,
+    flags: Flags,
     cwd: &Path,
     resume: bool,
     texts: &[&str],
+    launch: &AcpLaunch,
 ) {
-    // This test passes only `--agent`, so that the fake knows its role. The adapter adds nothing.
     assert_eq!(
-        seen.args,
-        ["--agent"],
+        seen.args, launch.args,
         "launch arguments are not on the allow-list"
     );
     let added = added_env(before, &seen.env);
-    assert_eq!(
-        added
-            .keys()
-            .map(|name| name.to_uppercase())
-            .collect::<Vec<_>>(),
-        [CAPTURE],
-        "variables added to the agent are not on the allow-list: {added:?}"
-    );
+    assert_added_env(&added, launch.env, flags);
+    let calls = acp_picked_calls();
+    let mut calls_seen = 0;
 
     let mut texts_left = texts.iter();
     let mut methods = Vec::new();
@@ -993,8 +1208,11 @@ fn check_acp(
                         "terminal": false, "elicitation": {"form": {}}}),
                     "client capabilities widened"
                 );
-                expect_keys(&params["clientInfo"], &["name", "version"], "clientInfo");
-                assert_eq!(params["clientInfo"]["name"], "verre");
+                assert_eq!(
+                    params["clientInfo"],
+                    json!({"name": "verre", "version": env!("CARGO_PKG_VERSION")}),
+                    "clientInfo is not on the allow-list"
+                );
             }
             "session/new" => assert_eq!(
                 params,
@@ -1012,6 +1230,17 @@ fn check_acp(
                     "prompt": [{"type": "text", "text": texts_left.next().unwrap()}]}),
                 "the user's text must arrive byte for byte as the only prompt content"
             ),
+            "session/set_config_option" => {
+                assert!(
+                    flags.picked && calls_seen < calls.len(),
+                    "unexpected session/set_config_option: {params}"
+                );
+                assert_eq!(
+                    params, &calls[calls_seen],
+                    "session/set_config_option is not on the allow-list"
+                );
+                calls_seen += 1;
+            }
             "session/close" => assert_eq!(params, &json!({"sessionId": "session-1"})),
             other => {
                 panic!("method {other} sent to the ACP agent is not on the allow-list: {params}")
@@ -1027,6 +1256,9 @@ fn check_acp(
             "session/new"
         },
     ];
+    if flags.picked {
+        expected.extend(calls.iter().map(|_| "session/set_config_option"));
+    }
     expected.extend(texts.iter().map(|_| "session/prompt"));
     assert_eq!(
         methods[..expected.len()],
@@ -1088,24 +1320,11 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Entry> {
     out
 }
 
-/// A few files in each agent's folder, dated years ago so that any rewrite changes the time.
-fn plant(home: &Path) {
+/// Writes the files and dates them years ago, so that any rewrite changes the time.
+fn plant_files(root: &Path, files: &[(&str, &str)]) {
     let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
-    for (path, content) in [
-        (".claude/settings.json", "{\"keep\":\"claude settings\"}"),
-        (
-            ".claude/projects/scratch/00000000-0000-4000-8000-000000000001.jsonl",
-            "{\"type\":\"summary\"}\n",
-        ),
-        (".codex/config.toml", "model = \"keep-this\"\n"),
-        (".codex/sessions/2020/01/01/rollout.jsonl", "{\"keep\":1}\n"),
-        (".gemini/settings.json", "{\"keep\":\"gemini\"}"),
-        (
-            ".agents/skills/example/SKILL.md",
-            "# keep this skill exactly\n",
-        ),
-    ] {
-        let path = home.join(path);
+    for (path, content) in files {
+        let path = root.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, content).unwrap();
         fs::File::options()
@@ -1115,6 +1334,27 @@ fn plant(home: &Path) {
             .set_modified(old)
             .unwrap();
     }
+}
+
+/// A few files in each agent's folder.
+fn plant(home: &Path) {
+    plant_files(
+        home,
+        &[
+            (".claude/settings.json", "{\"keep\":\"claude settings\"}"),
+            (
+                ".claude/projects/scratch/00000000-0000-4000-8000-000000000001.jsonl",
+                "{\"type\":\"summary\"}\n",
+            ),
+            (".codex/config.toml", "model = \"keep-this\"\n"),
+            (".codex/sessions/2020/01/01/rollout.jsonl", "{\"keep\":1}\n"),
+            (".gemini/settings.json", "{\"keep\":\"gemini\"}"),
+            (
+                ".agents/skills/example/SKILL.md",
+                "# keep this skill exactly\n",
+            ),
+        ],
+    );
 }
 
 fn vendor_only<'a>(
@@ -1131,18 +1371,127 @@ fn vendor_only<'a>(
         .collect()
 }
 
+/// Lines that say what is different between two snapshots, empty when nothing is.
+fn changes(
+    before: &BTreeMap<PathBuf, impl AsEntry>,
+    after: &BTreeMap<PathBuf, impl AsEntry>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for path in before
+        .keys()
+        .chain(after.keys())
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        match (before.get(path), after.get(path)) {
+            (Some(was), Some(now)) if was.entry() == now.entry() => {}
+            (Some(was), Some(now)) => {
+                let (was, now) = (was.entry(), now.entry());
+                out.push(format!(
+                    "{} changed (size {} -> {}, time {:?} -> {:?}, same content: {})",
+                    path.display(),
+                    was.len,
+                    now.len,
+                    was.modified,
+                    now.modified,
+                    was.content == now.content
+                ));
+            }
+            (Some(_), None) => out.push(format!("{} was removed", path.display())),
+            (None, _) => out.push(format!("{} was added", path.display())),
+        }
+    }
+    out
+}
+
+trait AsEntry {
+    fn entry(&self) -> &Entry;
+}
+
+impl AsEntry for Entry {
+    fn entry(&self) -> &Entry {
+        self
+    }
+}
+
+impl AsEntry for &Entry {
+    fn entry(&self) -> &Entry {
+        self
+    }
+}
+
+/// A project folder for one run, with the files an agent reads its instructions from. Nothing in it
+/// may change, whatever the run does: not a byte, not a modified time, no file added or removed.
+/// Each run has its own folder, and the capture file is kept outside it.
+struct Project {
+    path: PathBuf,
+    before: BTreeMap<PathBuf, Entry>,
+}
+
+fn project(scratch: &Scratch, name: &str) -> Project {
+    let raw = scratch.root.path().join(format!("project-{name}"));
+    fs::create_dir_all(&raw).unwrap();
+    plant_files(
+        &raw,
+        &[
+            ("CLAUDE.md", "# project rules\nkeep this exactly\n"),
+            ("AGENTS.md", "# agents file\nkeep this exactly\n"),
+            ("GEMINI.md", "# gemini file\n"),
+            (
+                ".mcp.json",
+                "{\"mcpServers\":{\"keep\":{\"command\":\"x\"}}}",
+            ),
+            (
+                ".claude/settings.local.json",
+                "{\"keep\":\"local settings\"}",
+            ),
+            (
+                ".claude/skills/demo/SKILL.md",
+                "# keep this skill exactly\n",
+            ),
+            (".codex/config.toml", "model = \"keep-this\"\n"),
+        ],
+    );
+    // Spelled the way the Core spells it: the real path, without the Windows `\\?\` prefix.
+    let canonical = raw.canonicalize().unwrap();
+    let path = match canonical
+        .to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+    {
+        Some(plain) => PathBuf::from(plain),
+        None => canonical,
+    };
+    let before = snapshot(&path);
+    assert!(
+        before.len() >= 7,
+        "the planted project files are in the snapshot"
+    );
+    Project { path, before }
+}
+
+impl Project {
+    fn finish(self) {
+        let after = snapshot(&self.path);
+        let changed = changes(&self.before, &after);
+        assert!(
+            changed.is_empty(),
+            "the project folder changed during the run: {changed:#?}"
+        );
+    }
+}
+
 fn vendor_folders_unchanged_in_scratch_home() {
     const VENDOR: [&str; 4] = [".claude", ".codex", ".gemini", ".agents"];
     let scratch = scratch("folders");
     plant(&scratch.home);
     let before = snapshot(&scratch.home);
     assert!(before.len() >= 14, "the planted files are in the snapshot");
-    let cwd = scratch.root.path().to_path_buf();
+    let direct = ["claude", "codex", "acp"].map(|name| project(&scratch, name));
+    let core = ["core-claude", "core-codex", "core-acp"].map(|name| project(&scratch, name));
     runtime().block_on(async {
         let projects = scratch.home.join(".claude").join("projects");
         let claude = ClaudeAgent::from_spec(Some(spec_with_capture(&scratch)), projects);
         let (sink, mut events) = mpsc::unbounded_channel();
-        let session = claude.start(request(&cwd), sink).await.unwrap();
+        let session = claude.start(request(&direct[0].path), sink).await.unwrap();
         turn_end(&mut events).await;
         // Claude also reads its own session list from the folder.
         let _ = claude.list(None).await;
@@ -1151,51 +1500,37 @@ fn vendor_folders_unchanged_in_scratch_home() {
 
         converse(
             &CodexAgent::from_spec(Some(spec_with_capture(&scratch))),
-            &cwd,
+            &direct[1].path,
         )
         .await;
-        converse(&acp_agent(&scratch), &cwd).await;
+        converse(&acp_agent(&scratch), &direct[2].path).await;
 
         // The Core as the app runs it on this home: it watches and lists the agents' history
         // folders, starts a chat for each agent, releases it and resumes it with a new message.
-        let project = project(&scratch);
         drive_core(
             &scratch,
-            vec![
-                ("claude", claude_agent(&scratch)),
-                ("codex", codex_agent(&scratch)),
-                ("inject", Arc::new(acp_agent(&scratch)) as Arc<dyn Agent>),
+            &[
+                Chat::new("claude", claude_agent(&scratch), &core[0]),
+                Chat::new("codex", codex_agent(&scratch), &core[1]),
+                Chat::new(
+                    "inject",
+                    Arc::new(acp_agent(&scratch)) as Arc<dyn Agent>,
+                    &core[2],
+                ),
             ],
-            &project,
             true,
             true,
+            false,
         )
         .await;
     });
+    for project in direct.into_iter().chain(core) {
+        project.finish();
+    }
     let after = snapshot(&scratch.home);
     let (before_vendor, after_vendor) =
         (vendor_only(&before, &VENDOR), vendor_only(&after, &VENDOR));
-    let mut changes = Vec::new();
-    for path in before_vendor
-        .keys()
-        .chain(after_vendor.keys())
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        match (before_vendor.get(path), after_vendor.get(path)) {
-            (Some(was), Some(now)) if was == now => {}
-            (Some(was), Some(now)) => changes.push(format!(
-                "{} changed (size {} -> {}, time {:?} -> {:?}, same content: {})",
-                path.display(),
-                was.len,
-                now.len,
-                was.modified,
-                now.modified,
-                was.content == now.content
-            )),
-            (Some(_), None) => changes.push(format!("{} was removed", path.display())),
-            (None, _) => changes.push(format!("{} was added", path.display())),
-        }
-    }
+    let changes = changes(&before_vendor, &after_vendor);
     assert!(
         changes.is_empty(),
         "an agent's own folder changed (files, sizes, contents or modified times): {changes:#?}"
@@ -1218,6 +1553,9 @@ struct Ws {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     next_id: u64,
     session: String,
+    /// Events that arrived while a call waited for its reply. They are kept, in order, so that a
+    /// later wait still sees an event that was already there.
+    events: VecDeque<Value>,
 }
 
 impl Ws {
@@ -1247,14 +1585,27 @@ impl Ws {
                 assert!(frame["error"].is_null(), "{method}: {frame}");
                 return frame["result"].clone();
             }
+            if frame["event"].is_string() {
+                self.events.push_back(frame);
+            }
         }
     }
 
     async fn until_completed(&mut self, thread: &str) {
+        let done = |frame: &Value| {
+            frame["event"] == "thread.completed" && frame["data"]["thread"]["id"] == thread
+        };
+        if let Some(position) = self.events.iter().position(done) {
+            self.events.remove(position);
+            return;
+        }
         loop {
             let frame = self.recv().await;
-            if frame["event"] == "thread.completed" && frame["data"]["thread"]["id"] == thread {
+            if done(&frame) {
                 return;
+            }
+            if frame["event"].is_string() {
+                self.events.push_back(frame);
             }
         }
     }
@@ -1290,31 +1641,45 @@ fn codex_agent(scratch: &Scratch) -> Arc<dyn Agent> {
     Arc::new(CodexAgent::from_spec(Some(spec_with_capture(scratch))))
 }
 
-/// A project folder for the chats, spelled the way the Core spells it.
-fn project(scratch: &Scratch) -> PathBuf {
-    let path = scratch.root.path().join("project");
-    fs::create_dir_all(&path).unwrap();
-    let canonical = path.canonicalize().unwrap();
-    match canonical
-        .to_str()
-        .and_then(|text| text.strip_prefix(r"\\?\"))
-    {
-        Some(plain) => PathBuf::from(plain),
-        None => canonical,
+/// One chat of one agent in the Core test, in its own project folder.
+struct Chat {
+    agent_id: &'static str,
+    agent: Arc<dyn Agent>,
+    cwd: PathBuf,
+}
+
+impl Chat {
+    fn new(agent_id: &'static str, agent: Arc<dyn Agent>, project: &Project) -> Self {
+        Self {
+            agent_id,
+            agent,
+            cwd: project.path.clone(),
+        }
+    }
+}
+
+/// The options a user picks for each agent: a model, a mode and a thinking level, none of them the
+/// default, in the words that agent's own option list uses.
+fn picked_options(agent_id: &str) -> Value {
+    match agent_id {
+        "claude" => json!({"model": "sonnet", "mode": "plan", "effort": "high"}),
+        "codex" => json!({"model": "fixture-b", "mode": "plan", "effort": "high"}),
+        _ => json!({"model": "m2", "mode": "plan", "thought_level": "high"}),
     }
 }
 
 /// Starts a real `Core` on the scratch home with the given agents and drives one chat per agent
-/// through its WebSocket API: `threads.start` with the first message, then (after releasing the
-/// agent process first, if `release` is set) `threads.send` with the second one.
+/// through its WebSocket API: `threads.start` with the first message (and the picked options, if
+/// `picked`), then (after releasing the agent process first, if `release` is set) `threads.send`
+/// with the second one.
 async fn drive_core(
     scratch: &Scratch,
-    agents: Vec<(&str, Arc<dyn Agent>)>,
-    cwd: &Path,
+    chats: &[Chat],
     release: bool,
     read_history: bool,
+    picked: bool,
 ) {
-    let mut registry = Registry::new(agents.iter().map(|(_, agent)| agent.clone())).unwrap();
+    let mut registry = Registry::new(chats.iter().map(|chat| chat.agent.clone())).unwrap();
     if read_history {
         registry = registry
             .watch_history(
@@ -1346,20 +1711,20 @@ async fn drive_core(
         socket,
         next_id: 0,
         session: auth["session"].as_str().unwrap().to_owned(),
+        events: VecDeque::new(),
     };
     ws.call(
         "app.hello",
         json!({"clientName": "e2e", "protocolVersion": 1}),
     )
     .await;
-    for (agent_id, _) in &agents {
-        let started = ws
-            .call(
-                "threads.start",
-                json!({"agentId": agent_id, "cwd": cwd,
-                    "content": [{"type": "text", "text": FIRST}]}),
-            )
-            .await;
+    for chat in chats {
+        let mut start = json!({"agentId": chat.agent_id, "cwd": chat.cwd,
+            "content": [{"type": "text", "text": FIRST}]});
+        if picked {
+            start["options"] = picked_options(chat.agent_id);
+        }
+        let started = ws.call("threads.start", start).await;
         let thread = started["thread"]["id"].as_str().unwrap().to_owned();
         ws.until_completed(&thread).await;
         if release {
@@ -1377,8 +1742,8 @@ async fn drive_core(
     }
     let _ = stop.send(());
     serving.await.unwrap().unwrap();
-    for (_, agent) in &agents {
-        agent.shutdown().await;
+    for chat in chats {
+        chat.agent.shutdown().await;
     }
 }
 
@@ -1393,7 +1758,7 @@ fn split_probes(all: Vec<Seen>) -> (Vec<Seen>, Vec<Seen>) {
 
 /// The options probe: the usual launch plus `--no-session-persistence` (nothing is saved), and
 /// only the initialize request on its input.
-fn check_claude_probe(seen: &Seen, before: &BTreeMap<String, String>) {
+fn check_claude_probe(seen: &Seen, before: &BTreeMap<String, String>, flags: Flags) {
     let fixed = CLAUDE_ARGS.len() - 1;
     assert_eq!(seen.args.len(), fixed + 3, "{:?}", seen.args);
     assert_eq!(seen.args[fixed], "--session-id");
@@ -1401,103 +1766,389 @@ fn check_claude_probe(seen: &Seen, before: &BTreeMap<String, String>) {
     let allowed: Vec<&str> = CLAUDE_ARGS.iter().map(|(arg, _)| *arg).collect();
     assert_eq!(seen.args[..fixed], allowed[..fixed]);
     let added = added_env(before, &seen.env);
-    assert_eq!(added.len(), CLAUDE_ENV.len(), "{added:?}");
+    let want: Vec<(&str, Option<&str>)> = CLAUDE_ENV
+        .iter()
+        .map(|(name, value, _)| (*name, *value))
+        .collect();
+    assert_added_env(&added, &want, flags);
     let rows = rows(seen);
     assert_eq!(rows.len(), 1, "the options probe receives no message");
     assert_eq!(rows[0]["request"], json!({"subtype": "initialize"}));
 }
 
-fn s1b_core(release: bool) {
+/// The three adapters through the Core. `picked` starts each chat with the options of
+/// `picked_options()`, which must then reach the agent only through its own switches, at start and
+/// again after a resume.
+fn s1b_core(release: bool, picked: bool) {
+    let flags = Flags {
+        capture_added: true,
+        picked,
+    };
+
     // Claude
     let scratch_claude = scratch("core-claude");
     let before = parent_env();
-    let cwd = project(&scratch_claude);
+    let work = project(&scratch_claude, "claude");
     runtime().block_on(drive_core(
         &scratch_claude,
-        vec![("claude", claude_agent(&scratch_claude))],
-        &cwd,
+        &[Chat::new("claude", claude_agent(&scratch_claude), &work)],
         release,
         false,
+        picked,
     ));
     let (probes, processes) = split_probes(read_processes(&scratch_claude.capture));
     for probe in &probes {
-        check_claude_probe(probe, &before);
+        check_claude_probe(probe, &before, PLAIN);
     }
     let refs: Vec<&Seen> = processes.iter().collect();
     if release {
         assert_eq!(processes.len(), 2, "one process to start, one to resume");
-        let id = check_claude(&processes[0], &before, None, &[FIRST]);
-        check_claude(&processes[1], &before, Some(&id), &[SECOND]);
+        let id = check_claude(&processes[0], &before, flags, None, &[FIRST]);
+        check_claude(&processes[1], &before, flags, Some(&id), &[SECOND]);
     } else {
         assert_eq!(processes.len(), 1);
-        check_claude(&processes[0], &before, None, &[FIRST, SECOND]);
+        check_claude(&processes[0], &before, flags, None, &[FIRST, SECOND]);
     }
     assert_markers_once(&refs, &["MARKER-ONE-5b1f", "MARKER-TWO-9c3d"]);
+    let claude_resumed = processes.get(1).map(|seen| seen.lines.clone());
+    work.finish();
 
     // Codex
     let scratch_codex = scratch("core-codex");
     let before = parent_env();
-    let cwd = project(&scratch_codex);
+    let work = project(&scratch_codex, "codex");
     runtime().block_on(drive_core(
         &scratch_codex,
-        vec![("codex", codex_agent(&scratch_codex))],
-        &cwd,
+        &[Chat::new("codex", codex_agent(&scratch_codex), &work)],
         release,
         false,
+        picked,
     ));
     let processes = read_processes(&scratch_codex.capture);
     let refs: Vec<&Seen> = processes.iter().collect();
-    let cwd_text = cwd.to_string_lossy();
+    let cwd_text = work.path.to_string_lossy().into_owned();
     if release {
         assert_eq!(processes.len(), 2, "one process to start, one to resume");
-        check_codex(&processes[0], &before, &cwd_text, false, &[FIRST]);
-        check_codex(&processes[1], &before, &cwd_text, true, &[SECOND]);
+        check_codex(&processes[0], &before, flags, &cwd_text, false, &[FIRST]);
+        check_codex(&processes[1], &before, flags, &cwd_text, true, &[SECOND]);
     } else {
         assert_eq!(processes.len(), 1);
-        check_codex(&processes[0], &before, &cwd_text, false, &[FIRST, SECOND]);
+        check_codex(
+            &processes[0],
+            &before,
+            flags,
+            &cwd_text,
+            false,
+            &[FIRST, SECOND],
+        );
     }
     assert_markers_once(&refs, &["MARKER-ONE-5b1f", "MARKER-TWO-9c3d"]);
+    work.finish();
 
     // ACP
     let scratch_acp = scratch("core-acp");
     let before = parent_env();
-    let cwd = project(&scratch_acp);
+    let work = project(&scratch_acp, "acp");
     runtime().block_on(drive_core(
         &scratch_acp,
-        vec![(
+        &[Chat::new(
             "inject",
             Arc::new(acp_agent(&scratch_acp)) as Arc<dyn Agent>,
+            &work,
         )],
-        &cwd,
         release,
         false,
+        picked,
     ));
     let processes = read_processes(&scratch_acp.capture);
     let refs: Vec<&Seen> = processes.iter().collect();
     if release {
         assert_eq!(processes.len(), 2, "one process to start, one to resume");
-        check_acp(&processes[0], &before, &cwd, false, &[FIRST]);
-        check_acp(&processes[1], &before, &cwd, true, &[SECOND]);
+        check_acp(
+            &processes[0],
+            &before,
+            flags,
+            &work.path,
+            false,
+            &[FIRST],
+            &ACP_DIRECT,
+        );
+        check_acp(
+            &processes[1],
+            &before,
+            flags,
+            &work.path,
+            true,
+            &[SECOND],
+            &ACP_DIRECT,
+        );
     } else {
         assert_eq!(processes.len(), 1);
-        check_acp(&processes[0], &before, &cwd, false, &[FIRST, SECOND]);
+        check_acp(
+            &processes[0],
+            &before,
+            flags,
+            &work.path,
+            false,
+            &[FIRST, SECOND],
+            &ACP_DIRECT,
+        );
     }
     assert_markers_once(&refs, &["MARKER-ONE-5b1f", "MARKER-TWO-9c3d"]);
     if release {
-        // The resumed process was given the new text only.
-        for seen in [&read_processes(&scratch_claude.capture)[1], &processes[1]] {
+        // The resumed processes were given the new text only.
+        for lines in [claude_resumed.unwrap(), processes[1].lines.clone()] {
             assert!(
-                !seen.lines.iter().any(|line| line.contains("MARKER-ONE")),
+                !lines.iter().any(|line| line.contains("MARKER-ONE")),
                 "old text was replayed to a resumed agent"
             );
         }
     }
+    work.finish();
 }
 
 fn core_passes_only_user_text() {
-    s1b_core(false);
+    s1b_core(false, false);
 }
 
 fn resumed_chat_gets_only_the_new_text() {
-    s1b_core(true);
+    s1b_core(true, false);
+}
+
+/// Model, mode and thinking level chosen by the user: at start they reach each agent only through
+/// that agent's own switch (Claude: launch flags; Codex: the model on `thread/start`, the effort and
+/// collaboration mode on `turn/start`; ACP: `session/set_config_option`), and after a resume only
+/// through the same kind of switch, with nothing else added.
+fn picked_options_reach_the_agent_only_as_its_own_switches() {
+    s1b_core(false, true);
+    s1b_core(true, true);
+}
+
+// ----------------------------------------------------------------------------------------------
+// The launch of every built-in agent, as the app builds it
+// ----------------------------------------------------------------------------------------------
+
+/// Every built-in ACP agent: id, the program name the app looks for, the arguments it must launch
+/// with, and the variables it adds to the environment. Written by hand from the agents' own
+/// documented switches. A preset added or removed in `registry.rs` makes the test fail until this
+/// list says so; an argument or variable changed or added does too.
+#[allow(clippy::type_complexity)]
+const PRESETS: &[(&str, &str, &[&str], &[(&str, &str)])] = &[
+    ("antigravity", "agy", &["acp"], &[]),
+    (
+        "devin",
+        "devin",
+        &["acp", "--process-model", "in-process"],
+        &[],
+    ),
+    ("kiro", "kiro-cli", &["acp"], &[]),
+    ("gemini", "gemini", &["--acp"], &[]),
+    ("opencode", "opencode", &["acp"], &[]),
+    ("cursor", "cursor-agent", &["acp"], &[]),
+    ("copilot", "copilot", &["--acp"], &[]),
+    ("goose", "goose", &["acp"], &[]),
+    ("cline", "cline", &["--acp"], &[]),
+    ("kimi", "kimi-code", &["acp"], &[]),
+    ("qwen-code", "qwen", &["--acp"], &[]),
+    (
+        "droid",
+        "droid",
+        &["exec", "--output-format", "acp-daemon"],
+        &[
+            ("DROID_DISABLE_AUTO_UPDATE", "true"),
+            ("FACTORY_DROID_AUTO_UPDATE_ENABLED", "false"),
+        ],
+    ),
+    ("amp", "amp-acp", &[], &[]),
+    (
+        "auggie",
+        "auggie",
+        &["--acp"],
+        &[("AUGMENT_DISABLE_AUTO_UPDATE", "1")],
+    ),
+    ("vibe", "vibe-acp", &[], &[]),
+    ("kilo", "kilo", &["acp"], &[]),
+    ("grok", "grok", &["agent", "stdio"], &[]),
+    ("deepseek", "dsh", &["--profile", "acp"], &[]),
+    ("codebuddy", "codebuddy", &["--acp"], &[]),
+    ("pi", "pi-acp", &[], &[]),
+];
+
+/// Puts the environment back when the test ends, also when it fails.
+struct EnvGuard(Vec<(String, Option<std::ffi::OsString>)>);
+
+impl EnvGuard {
+    fn set(&mut self, name: &str, value: Option<&Path>) {
+        self.0.push((name.to_owned(), env::var_os(name)));
+        match value {
+            Some(value) => env::set_var(name, value),
+            None => env::remove_var(name),
+        }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (name, value) in self.0.drain(..).rev() {
+            match value {
+                Some(value) => env::set_var(&name, value),
+                None => env::remove_var(&name),
+            }
+        }
+    }
+}
+
+/// Every agent in `Registry::from_settings` (the one the app uses on start-up) is started under its
+/// own program name by a stand-in, and what the stand-in receives is compared with the hand-written
+/// list above. No real agent can start: the search path holds only the stand-ins, and every folder
+/// the search reads (home, AppData, XDG and the like) is the scratch folder.
+fn every_built_in_agent_has_the_approved_launch() {
+    let scratch = scratch("launch");
+    let bin = scratch.root.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let exe = |name: &str| {
+        if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_owned()
+        }
+    };
+    // One copy of the test program, the other names are links to it. The copy is not the running
+    // file, so the folder can be removed afterwards.
+    let names: Vec<&str> = ["claude", "codex"]
+        .into_iter()
+        .chain(PRESETS.iter().map(|preset| preset.1))
+        .collect();
+    let first = bin.join(exe(names[0]));
+    fs::copy(env::current_exe().unwrap(), &first).unwrap();
+    for name in &names[1..] {
+        let path = bin.join(exe(name));
+        if fs::hard_link(&first, &path).is_err() {
+            fs::copy(&first, &path).unwrap();
+        }
+    }
+
+    let mut guard = EnvGuard(Vec::new());
+    let nowhere = scratch.root.path().join("nowhere");
+    guard.set("PATH", Some(&bin));
+    for name in [
+        "APPDATA",
+        "LOCALAPPDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+    ] {
+        // Windows makes ProgramFiles and ProgramW6432 agree in the environment of a new process, so
+        // they get the same folder here.
+        let leaf = if name == "ProgramW6432" {
+            "ProgramFiles"
+        } else {
+            name
+        };
+        guard.set(name, Some(&nowhere.join(leaf)));
+    }
+    guard.set("DSH_HOME", Some(&scratch.home.join(".dsh")));
+    for name in [
+        "NVM_DIR",
+        "NVM_BIN",
+        "FNM_DIR",
+        "FNM_MULTISHELL_PATH",
+        "VOLTA_HOME",
+        "BUN_INSTALL",
+        "CARGO_HOME",
+        "NPM_CONFIG_PREFIX",
+        "PNPM_HOME",
+        "ANTHROPIC_BASE_URL",
+    ] {
+        guard.set(name, None);
+    }
+
+    let registry = Registry::from_settings(&verre_proto::rpc::Settings::default()).unwrap();
+    let mut have: Vec<String> = registry.all().map(|agent| agent.id().to_owned()).collect();
+    have.sort();
+    let mut want: Vec<String> = ["claude", "codex"]
+        .into_iter()
+        .chain(PRESETS.iter().map(|preset| preset.0))
+        .map(str::to_owned)
+        .collect();
+    want.sort();
+    assert_eq!(
+        have, want,
+        "the built-in agents are not the list in this test: add or remove the entry, with its launch"
+    );
+
+    for id in want {
+        let capture = scratch.root.path().join(format!("capture-{id}.jsonl"));
+        env::set_var(CAPTURE, &capture);
+        let before = parent_env();
+        let work = project(&scratch, &id);
+        let agent = registry.get(&id).unwrap();
+        runtime().block_on(async {
+            let (sink, mut events) = mpsc::unbounded_channel();
+            let session = agent
+                .start(request(&work.path), sink)
+                .await
+                .unwrap_or_else(|error| panic!("{id} did not start: {error:?}"));
+            turn_end(&mut events).await;
+            session.detach().await;
+            agent.shutdown().await;
+        });
+        assert!(
+            capture.is_file(),
+            "{id}: the stand-in was not started, so something else was"
+        );
+        let processes = read_processes(&capture);
+        assert_eq!(
+            processes.len(),
+            1,
+            "{id}: one process, got {}",
+            processes.len()
+        );
+        let seen = &processes[0];
+        let flags = Flags {
+            capture_added: false,
+            picked: false,
+        };
+        match id.as_str() {
+            "claude" => {
+                check_claude(seen, &before, flags, None, &[FIRST]);
+            }
+            "codex" => check_codex(
+                seen,
+                &before,
+                flags,
+                &work.path.to_string_lossy(),
+                false,
+                &[FIRST],
+            ),
+            _ => {
+                let preset = PRESETS.iter().find(|preset| preset.0 == id).unwrap();
+                let env: Vec<(&str, Option<&str>)> = preset
+                    .3
+                    .iter()
+                    .map(|(name, value)| (*name, Some(*value)))
+                    .collect();
+                check_acp(
+                    seen,
+                    &before,
+                    flags,
+                    &work.path,
+                    false,
+                    &[FIRST],
+                    &AcpLaunch {
+                        args: preset.2,
+                        env: &env,
+                    },
+                );
+            }
+        }
+        assert_markers_once(&[seen], &["MARKER-ONE-5b1f"]);
+        work.finish();
+    }
+    env::remove_var(CAPTURE);
+    drop(guard);
 }
