@@ -580,7 +580,10 @@ fn s4a_repair_claim_many_creates_at_once_never_damage_each_other() {
 // `\n` is a line break, goes to stderr and the call exits 128), half-add (a `git worktree add`
 // call registers the worktree without filling it, so that there is a record and no index, writes
 // arg1 to stderr and exits 128), link-fail (our new empty folder of a `git worktree add` call is
-// replaced by a link to folder arg1, its path is noted in `linked`, and the call exits 128).
+// replaced by a link to folder arg1, its path is noted in `linked`, and the call exits 128),
+// translate (the real call runs, and the line of its error output that starts with "Preparing
+// worktree" is replaced by arg1, so that it is the first line there and no English one is left;
+// `translated` is written when that happened).
 // In arg1 and arg2, $FOLDER is the folder and $BRANCH the branch of a `git worktree add` call,
 // $PROJECT is the project, $OUTER the folder `shipment-worktrees` beside it and $WORKTREES
 // `$OUTER/<project name>`. A group whose name starts with `late-` applies only after a `git
@@ -815,6 +818,32 @@ fn act(rule: &Rule, args: &[String], wd: &Path, dir: &Path, real: &str) {
             let _ = fs::write(dir.join("linked"), folder.as_bytes());
             eprintln!("fatal: stand-in git gave up while it was making the folder");
             exit(128);
+        }
+        "translate" => {
+            let out = Command::new(real).args(args).output();
+            let Ok(out) = out else {
+                eprintln!("stand-in: could not run git");
+                exit(97);
+            };
+            let _ = std::io::stdout().write_all(&out.stdout);
+            let text = String::from_utf8_lossy(&out.stderr).into_owned();
+            let mut replaced = false;
+            let mut lines: Vec<String> = Vec::new();
+            for line in text.lines() {
+                if !replaced && line.starts_with("Preparing worktree") {
+                    replaced = true;
+                    lines.push(a1.clone());
+                } else {
+                    lines.push(line.to_string());
+                }
+            }
+            if replaced {
+                let _ = fs::write(dir.join("translated"), "yes");
+            }
+            for line in lines {
+                eprintln!("{line}");
+            }
+            exit(out.status.code().unwrap_or(1));
         }
         "vanish" => {
             if let Ok(me) = env::current_exe() {
@@ -4439,4 +4468,220 @@ fn s4a_round4_f6_project_folder_that_is_a_file_is_refused_and_left_alone() {
         "a branch stays"
     );
     assert_eq!(recorded_worktrees(&project), vec![canonical(&project)]);
+}
+
+// --- Round 4b: B2 a link to a folder that is not there, B3 Git's progress line in any language ------
+
+const GERMAN_PROGRESS: &str =
+    "Bereite Arbeitsverzeichnis vor (checke aus 'shipment/fix-cart-total')";
+
+/// A link whose target was there when the link was made and is gone now.
+fn make_broken_link(scratch: &Scratch, link: &Path) {
+    let target = scratch.base.join("gone-folder");
+    fs::create_dir_all(&target).unwrap();
+    make_link(link, &target);
+    fs::remove_dir(&target).unwrap();
+    assert!(
+        fs::symlink_metadata(link).is_ok() && fs::metadata(link).is_err(),
+        "the test needs a link whose target is gone"
+    );
+}
+
+fn assert_refused_for_a_broken_link(scratch: &Scratch, project: &Path, error: &str, link: &Path) {
+    assert!(
+        error.contains("is a link to a folder that cannot be found"),
+        "the refusal does not say that the folder is a link to a folder that cannot be found: {error}"
+    );
+    assert!(
+        mentions_path(error, link),
+        "the refusal does not name the link {}: {error}",
+        link.display()
+    );
+    assert!(
+        fs::symlink_metadata(link).is_ok(),
+        "the link was removed: {error}"
+    );
+    assert!(
+        fs::metadata(link).is_err(),
+        "something made the link's target: {error}"
+    );
+    assert!(!scratch.base.join("gone-folder").exists());
+    assert_eq!(
+        listed_branches(project),
+        Vec::<String>::new(),
+        "a branch stays: {error}"
+    );
+    assert_eq!(recorded_worktrees(project), vec![canonical(project)]);
+}
+
+#[test]
+fn s4a_round4b_b2_shipment_worktrees_that_is_a_broken_link_is_refused_before_any_claim() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    make_broken_link(&scratch, &scratch.outer());
+
+    let error = create(&project, "Fix cart total")
+        .expect_err("a link to a folder that is not there is refused")
+        .to_string();
+
+    assert_refused_for_a_broken_link(&scratch, &project, &error, &scratch.outer());
+}
+
+#[test]
+fn s4a_round4b_b2_project_folder_that_is_a_broken_link_is_refused_before_any_claim() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    fs::create_dir_all(scratch.outer()).unwrap();
+    make_broken_link(&scratch, &scratch.worktrees());
+
+    let error = create(&project, "Fix cart total")
+        .expect_err("a link to a folder that is not there is refused")
+        .to_string();
+
+    assert_refused_for_a_broken_link(&scratch, &project, &error, &scratch.worktrees());
+    assert_eq!(sorted_names(&scratch.outer()), vec!["proj".to_string()]);
+}
+
+/// Git translated: the real `worktree add` runs, and its own first line ("Preparing worktree
+/// (...)") is replaced by the German one, so no English progress line is left. The project's hook
+/// then writes `tail`.
+fn translated_git_scenario(tail: &str, check: fn(&str)) {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    let log = scratch.base.join("hook.log");
+    install_post_checkout(&project, &log, tail);
+    let stand_in = StandIn::open();
+    stand_in.tell(&scratch, &project);
+    stand_in.arm();
+    let result = create(&project, "Fix cart total");
+    stand_in.disarm();
+    assert!(
+        stand_in.dir.join("translated").exists(),
+        "Git's progress line was never replaced, so nothing was tested. Git calls made:\n{}",
+        stand_in.calls()
+    );
+    let made = result.expect("a failing hook must not fail the create");
+    let warning = made.warning.expect("a failing hook gives a warning");
+    assert!(
+        !warning.contains("Preparing worktree"),
+        "an English progress line is left, the scenario is wrong: {warning}"
+    );
+    check(&warning);
+}
+
+fn translated_git_rules() -> Vec<String> {
+    vec![format!(
+        "german|worktree|add|instead|translate|{GERMAN_PROGRESS}||1"
+    )]
+}
+
+#[test]
+fn s4a_round4b_b3_silent_failing_hook_behind_a_translated_git_gives_the_exit_status() {
+    if is_child() {
+        return translated_git_scenario("exit 1", |warning| {
+            let lower = warning.to_lowercase();
+            assert!(
+                !warning.contains("Bereite Arbeitsverzeichnis"),
+                "the warning gives Git's translated progress line as the reason: {warning}"
+            );
+            assert!(
+                lower.contains("exit code: 1") || lower.contains("exit status: 1"),
+                "a hook that printed nothing must show its exit status: {warning}"
+            );
+        });
+    }
+    run_child(
+        ChildSpec::new(
+            "s4a_round4b_b3_silent_failing_hook_behind_a_translated_git_gives_the_exit_status",
+        )
+        .stand_in(translated_git_rules()),
+    );
+}
+
+#[test]
+fn s4a_round4b_b3_hook_whose_last_line_mentions_the_branch_behind_a_translated_git_gives_that_line()
+{
+    if is_child() {
+        return translated_git_scenario(
+            "echo \"setup for 'shipment/fix-cart-total' failed: 3 problems\" >&2\nexit 1",
+            |warning| {
+                assert!(
+                    warning.contains("setup for 'shipment/fix-cart-total' failed: 3 problems"),
+                    "the hook's own line is dropped because it mentions the branch: {warning}"
+                );
+                assert!(
+                    !warning.contains("Bereite Arbeitsverzeichnis"),
+                    "the warning gives Git's translated progress line: {warning}"
+                );
+            },
+        );
+    }
+    run_child(
+        ChildSpec::new(
+            "s4a_round4b_b3_hook_whose_last_line_mentions_the_branch_behind_a_translated_git_gives_that_line",
+        )
+        .stand_in(translated_git_rules()),
+    );
+}
+
+#[test]
+fn s4a_round4b_b3_hook_whose_only_line_mentions_the_branch_gives_that_line_with_ordinary_git() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    let log = scratch.base.join("hook.log");
+    install_post_checkout(
+        &project,
+        &log,
+        "echo \"setup for 'shipment/fix-cart-total' failed\" >&2\nexit 1",
+    );
+
+    let made = create(&project, "Fix cart total").expect("a failing hook must not fail the create");
+
+    let warning = made.warning.expect("a failing hook gives a warning");
+    let lower = warning.to_lowercase();
+    assert!(
+        warning.contains("setup for 'shipment/fix-cart-total' failed"),
+        "the hook's only line is dropped because it mentions the branch: {warning}"
+    );
+    assert!(
+        !lower.contains("exit code: 1") && !lower.contains("exit status: 1"),
+        "the exit status is shown although the hook said something: {warning}"
+    );
+}
+
+#[test]
+fn s4a_round4b_b3_git_failure_with_a_translated_progress_line_gives_gits_own_line() {
+    if is_child() {
+        let scratch = Scratch::new();
+        let project = make_repo(&scratch);
+        let stand_in = StandIn::open();
+        stand_in.tell(&scratch, &project);
+        stand_in.arm();
+        let result = create(&project, "Fix cart total");
+        stand_in.disarm();
+        assert_eq!(
+            stand_in.fired("german"),
+            1,
+            "Git was never made to fail, so nothing was tested. Git calls made:\n{}",
+            stand_in.calls()
+        );
+        let error = result.expect_err("a failing add is refused").to_string();
+        assert!(
+            error.contains("the disk said no"),
+            "the error does not give Git's own line: {error}"
+        );
+        assert!(
+            !error.contains("Bereite Arbeitsverzeichnis"),
+            "the error gives Git's translated progress line as the reason: {error}"
+        );
+        return;
+    }
+    run_child(
+        ChildSpec::new(
+            "s4a_round4b_b3_git_failure_with_a_translated_progress_line_gives_gits_own_line",
+        )
+        .stand_in(vec![format!(
+            "german|worktree|add|instead|refuse|{GERMAN_PROGRESS}\\nthe disk said no||1"
+        )]),
+    );
 }

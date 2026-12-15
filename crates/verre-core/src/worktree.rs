@@ -1132,4 +1132,144 @@ mod tests {
         );
         assert!(!branch_listed(main.root(), "shipment/t"));
     }
+
+    // --- Round 4b -----------------------------------------------------------------------------
+
+    fn levels_of(scratch: &Scratch) -> [PathBuf; 3] {
+        let outer = scratch.0.join("shipment-worktrees");
+        let project = outer.join("proj");
+        let folder = project.join("task");
+        [outer, project, folder]
+    }
+
+    #[test]
+    fn made_flags_say_what_this_call_made() {
+        let scratch = Scratch::new();
+        let levels = levels_of(&scratch);
+        let (made, failure) = make_levels(&levels);
+        assert!(failure.is_none());
+        assert_eq!(made, [true, true, true]);
+
+        let scratch = Scratch::new();
+        let levels = levels_of(&scratch);
+        fs::create_dir_all(&levels[1]).unwrap();
+        let (made, failure) = make_levels(&levels);
+        assert!(failure.is_none());
+        assert_eq!(made, [false, false, true]);
+    }
+
+    /// Another project's failed create makes and removes the shared outer folder while this call
+    /// makes its three folders. The other thread removes the outer folder at most twice per round
+    /// (less than the limit of tries the code keeps for a folder that vanished) and never once the
+    /// project folder is in it, because a folder that is not empty cannot be removed. A bounded
+    /// retry therefore always gets through, and every round must end with all three folders, no
+    /// error, and flags that claim the two folders only this call can make.
+    #[test]
+    fn b1_make_levels_survives_another_thread_that_makes_and_removes_the_outer_folder() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicU64},
+            Arc,
+        };
+
+        let scratch = Scratch::new();
+        let levels = levels_of(&scratch);
+        let go = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(AtomicU64::new(0));
+        let quit = Arc::new(AtomicBool::new(false));
+        let other = {
+            let (outer, go, done, quit) = (
+                levels[0].clone(),
+                Arc::clone(&go),
+                Arc::clone(&done),
+                Arc::clone(&quit),
+            );
+            std::thread::spawn(move || {
+                let wait = |nanos: u64| {
+                    let start = Instant::now();
+                    while start.elapsed() < Duration::from_nanos(nanos) {
+                        std::hint::spin_loop();
+                    }
+                };
+                let mut seen = 0;
+                while !quit.load(Ordering::Acquire) {
+                    let round = go.load(Ordering::Acquire);
+                    if round == seen {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    seen = round;
+                    wait(round * 997 % 150_000);
+                    for cycle in 0..2 {
+                        let _ = fs::create_dir(&outer);
+                        wait((round + cycle) * 131 % 20_000);
+                        let _ = fs::remove_dir(&outer);
+                        wait(round * 53 % 10_000);
+                    }
+                    done.store(round, Ordering::Release);
+                }
+            })
+        };
+
+        let started = Instant::now();
+        let (mut rounds, mut failures) = (0u64, Vec::new());
+        while rounds < 20_000 && started.elapsed() < Duration::from_secs(8) {
+            rounds += 1;
+            go.store(rounds, Ordering::Release);
+            let (made, failure) = make_levels(&levels);
+            while done.load(Ordering::Acquire) != rounds {
+                std::hint::spin_loop();
+            }
+            match failure {
+                Some((path, error)) => failures.push(format!(
+                    "round {rounds}: {} stopped it: {}",
+                    path.display(),
+                    error.map_or("it is a file".to_string(), |error| error.to_string())
+                )),
+                None => {
+                    if !levels.iter().all(|level| level.is_dir()) {
+                        failures.push(format!("round {rounds}: a folder is missing: {made:?}"));
+                    } else if !(made[1] && made[2]) {
+                        failures.push(format!(
+                            "round {rounds}: the flags do not claim the folders only this call can \
+                             make: {made:?}"
+                        ));
+                    }
+                }
+            }
+            let _ = fs::remove_dir(&levels[2]);
+            let _ = fs::remove_dir(&levels[1]);
+            let _ = fs::remove_dir(&levels[0]);
+        }
+        quit.store(true, Ordering::Release);
+        other.join().unwrap();
+
+        assert!(
+            failures.is_empty(),
+            "{} of {rounds} rounds failed, the first ones: {:#?}",
+            failures.len(),
+            &failures[..failures.len().min(5)]
+        );
+        eprintln!("b1: {rounds} rounds in {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn b4_hook_note_for_a_hook_that_may_still_run_says_the_lock_may_go_only_when_git_has_ended() {
+        let scratch = Scratch::new();
+        let (main, commit) = project(&scratch);
+        let container = scratch.0.join("shipment-worktrees").join("proj");
+        let claim = claimed(&main, &commit, &container);
+        let lock = claim.folder.join("index.lock");
+
+        let note = claim.hook_note(
+            &format!("took too long{}", stop_note(false)),
+            Some(lock.clone()),
+        );
+
+        let lower = note.to_lowercase();
+        assert!(note.contains(&lock.display().to_string()), "{note}");
+        assert!(
+            lower.contains("only once git has ended") || lower.contains("only after git has ended"),
+            "the note does not say that the file may be removed only once Git has ended: {note}"
+        );
+    }
 }
