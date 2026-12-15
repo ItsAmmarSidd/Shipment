@@ -63,6 +63,9 @@ pub(super) fn spawn(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .process_group(0);
+    for name in spec.env_remove {
+        command.env_remove(name);
+    }
     #[cfg(target_os = "linux")]
     super::remove_appimage_environment(command.as_std_mut());
     if let Some(cwd) = spec.cwd {

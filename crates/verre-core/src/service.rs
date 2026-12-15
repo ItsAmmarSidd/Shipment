@@ -220,6 +220,18 @@ impl Core {
         repo.worktrees().await
     }
 
+    pub async fn create_worktree(
+        &self,
+        params: WorktreeCreateParams,
+    ) -> Result<WorktreeCreateResult> {
+        let made = crate::worktree::create(Path::new(params.cwd.trim()), &params.title).await?;
+        Ok(WorktreeCreateResult {
+            path: made.path.to_string_lossy().into_owned(),
+            branch: made.branch,
+            warning: made.warning,
+        })
+    }
+
     pub(crate) async fn read_workspace_file(
         &self,
         params: WorkspaceFileParams,

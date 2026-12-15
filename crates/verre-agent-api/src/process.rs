@@ -38,6 +38,8 @@ pub struct SpawnSpec {
     pub cwd: Option<PathBuf>,
     /// The agent inherits the environment with these overrides. Values are masked in the log.
     pub env: BTreeMap<OsString, OsString>,
+    /// Variables of the parent environment the process must not inherit.
+    pub env_remove: Vec<OsString>,
 }
 
 impl SpawnSpec {
@@ -47,6 +49,7 @@ impl SpawnSpec {
             args: Vec::new(),
             cwd: None,
             env: BTreeMap::new(),
+            env_remove: Vec::new(),
         }
     }
 }

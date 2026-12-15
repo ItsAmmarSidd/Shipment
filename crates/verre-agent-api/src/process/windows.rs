@@ -101,7 +101,7 @@ pub(super) fn spawn(
         .cwd
         .map(|path| terminated(path.as_os_str()))
         .transpose()?;
-    let env = environment(spec.env.into_iter().collect())?;
+    let env = environment(spec.env.into_iter().collect(), &spec.env_remove)?;
     let (child_stdin, stdin) = io::pipe()?;
     let (stdout, child_stdout) = io::pipe()?;
     let (stderr, child_stderr) = io::pipe()?;
@@ -393,13 +393,20 @@ fn command_line(program: &OsStr, args: &[OsString]) -> io::Result<Vec<u16>> {
     Ok(command)
 }
 
-fn environment(overrides: Vec<(OsString, OsString)>) -> io::Result<Option<Vec<u16>>> {
-    if overrides.is_empty() {
+fn environment(
+    overrides: Vec<(OsString, OsString)>,
+    removed: &[OsString],
+) -> io::Result<Option<Vec<u16>>> {
+    if overrides.is_empty() && removed.is_empty() {
         return Ok(None);
     }
     let mut vars = std::env::vars_os()
         .map(|(name, value)| Ok((wide(&name)?, wide(&value)?)))
         .collect::<io::Result<Vec<_>>>()?;
+    for name in removed {
+        let name = wide(name)?;
+        vars.retain(|(key, _)| compare_keys(key, &name) != Ordering::Equal);
+    }
     for (name, value) in overrides {
         let name = wide(&name)?;
         if name.is_empty() || name.contains(&(b'=' as u16)) {

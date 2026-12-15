@@ -20,6 +20,14 @@ use crate::{
     sessions::Thread,
 };
 
+fn worktrees_available() -> Result<()> {
+    if crate::flags::enabled(crate::flags::Flag::M0Worktree) {
+        Ok(())
+    } else {
+        Err(bad_request("Worktrees are not available in this build yet"))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Connection {
     pub(super) hello: bool,
@@ -472,6 +480,24 @@ async fn call(
             let params: WorkspacePathParams = parse(params)?;
             let cwd = workspace_cwd(state, client, &params.cwd)?;
             output(core.worktrees(&cwd, client.remote()).await?)
+        }
+        "workspace.createWorktree" => {
+            client.desktop()?;
+            worktrees_available()?;
+            let params = parse(params)?;
+            let core = core.clone();
+            // Finishes or cleans up even if this connection drops, so a closed window never
+            // leaves a branch or folder half made.
+            output(
+                tokio::spawn(async move { core.create_worktree(params).await })
+                    .await
+                    .map_err(internal)??,
+            )
+        }
+        "workspace.checkWorktreeRemoval" | "workspace.removeWorktree" => {
+            client.desktop()?;
+            worktrees_available()?;
+            Err(bad_request("Removing a worktree is not available yet"))
         }
         "workspace.openExternal" => {
             client.desktop()?;
