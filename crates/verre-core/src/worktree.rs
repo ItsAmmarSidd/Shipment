@@ -22,8 +22,10 @@ use crate::{
 };
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
-/// For every Git call that changes something: the branch, the worktree add (fill and hook).
+/// For the Git calls that change a reference.
 const GIT_LIMIT: Duration = Duration::from_secs(300);
+/// For the worktree add, which fills the folder and runs the hook; a large project takes longer.
+const ADD_LIMIT: Duration = Duration::from_secs(900);
 const GIT_LIMIT_VAR: &str = "SHIPMENT_WORKTREE_GIT_TIMEOUT_MS";
 const LOCK_WAIT: Duration = Duration::from_secs(60);
 const LOCK_WAIT_VAR: &str = "SHIPMENT_WORKTREE_LOCK_WAIT_MS";
@@ -34,6 +36,9 @@ const BRANCH_FALLBACK: &str = "task";
 const BRANCH_SLUG_LIMIT: usize = 50;
 const NOT_A_PROJECT: &str = "This folder is not a Git project, so it cannot get a worktree";
 const RECORD: &str = "its worktree record";
+const OUTER_FOLDER: &str = "shipment-worktrees";
+/// How often a folder that vanished between two steps is made again.
+const REMAKE_LIMIT: u32 = 5;
 
 /// A limit in milliseconds from `var`, but only in builds with debug assertions (the tests).
 fn limit(default: Duration, var: &str) -> Duration {
@@ -74,12 +79,19 @@ pub(crate) async fn lock_project(shared_git_dir: &Path, wait: Duration) -> Resul
 pub(crate) struct Made {
     pub path: PathBuf,
     pub branch: String,
-    /// Set when the worktree is ready but the project's own post-checkout hook did not run well.
+    /// Set when the worktree exists but the project's post-checkout hook did not run well, or an
+    /// earlier try of this request left something in place.
     pub warning: Option<String>,
 }
 
 /// Creates a new worktree and branch beside the project that contains `cwd`.
 pub(crate) async fn create(cwd: &Path, title: &str) -> Result<Made> {
+    if !cwd.is_absolute() {
+        return Err(bad_request(format!(
+            "The project folder must be given as an absolute path, but it is {}",
+            cwd.display()
+        )));
+    }
     git_program()?;
     let Some(found) = Repository::discover(cwd).await? else {
         return Err(refused_folder(cwd).await);
@@ -92,9 +104,11 @@ pub(crate) async fn create(cwd: &Path, title: &str) -> Result<Made> {
             "This project folder has no parent folder for worktrees",
         ));
     };
-    let container = parent.join(format!("{}-worktrees", name.to_string_lossy()));
+    let outer = parent.join(OUTER_FOLDER);
+    let container = outer.join(name);
 
     let _held = lock_project(&shared, limit(LOCK_WAIT, LOCK_WAIT_VAR)).await?;
+    check_folders(&[&outer, &container]).await?;
     let main = Repository::at(main_root);
     let (commit, taken, recorded) =
         tokio::try_join!(head_commit(&main), local_branches(&main), records(&main))?;
@@ -116,12 +130,17 @@ pub(crate) async fn create(cwd: &Path, title: &str) -> Result<Made> {
         };
         let branch = format!("{prefix}{tail}");
         let folder = container.join(&tail);
-        if branch_blocked(&taken, &branch.to_lowercase())
-            || folder_taken(&folder, &recorded).await?
-        {
+        let blocked = branch_blocked(&taken, &branch.to_lowercase())
+            || folder_taken(&folder, &recorded)
+                .await
+                .map_err(|error| with_left(error, &abandoned))?;
+        if blocked {
             continue;
         }
-        if !claim_branch(&main, &branch, &commit).await? {
+        if !claim_branch(&main, &branch, &commit)
+            .await
+            .map_err(|error| with_left(error, &abandoned))?
+        {
             continue;
         }
         let mut claim = Claim {
@@ -130,6 +149,7 @@ pub(crate) async fn create(cwd: &Path, title: &str) -> Result<Made> {
             commit: &commit,
             folder,
             container: &container,
+            made_outer: false,
             made_container: false,
             made_folder: false,
             abandoned: Vec::new(),
@@ -175,9 +195,9 @@ async fn refused_folder(cwd: &Path) -> AgentError {
         {
             if errors.contains("dubious ownership") {
                 return bad_request(format!(
-                    "Git will not open {} because the folder belongs to another user. {}",
+                    "Git will not open {} because the folder belongs to another user. Git says:\n{}",
                     cwd.display(),
-                    why(&errors)
+                    errors.trim()
                 ));
             }
         }
@@ -191,7 +211,9 @@ struct Claim<'a> {
     branch: String,
     commit: &'a str,
     folder: PathBuf,
+    /// The folder of this project inside `shipment-worktrees`, which is its parent.
     container: &'a Path,
+    made_outer: bool,
     made_container: bool,
     made_folder: bool,
     /// What earlier, abandoned tries of this request left in place.
@@ -214,52 +236,42 @@ impl Claim<'_> {
         bad_request(compose(reason, &left))
     }
 
-    /// Makes the container if missing and then the worktree folder. `Ok(false)` means someone
-    /// else already has the folder; it is theirs and is never touched.
+    fn outer(&self) -> &Path {
+        self.container.parent().unwrap_or(self.container)
+    }
+
+    /// Makes `shipment-worktrees`, the project's folder in it and the worktree folder, as far as
+    /// they are missing. `Ok(false)` means someone else already has the worktree folder; it is
+    /// theirs and is never touched.
     async fn make_folders(&mut self) -> Result<bool> {
-        fn make(path: &Path) -> io::Result<bool> {
-            match fs::create_dir(path) {
-                Ok(()) => Ok(true),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-                Err(error) => Err(error),
-            }
-        }
-        let (container, folder) = (self.container.to_path_buf(), self.folder.clone());
-        let made = blocking(move || {
-            let container_made = make(&container).map_err(|error| (container.clone(), error))?;
-            match make(&folder) {
-                Ok(folder_made) => Ok((container_made, folder_made)),
-                Err(error) => {
-                    if container_made {
-                        let _ = fs::remove_dir(&container);
-                    }
-                    Err((folder, error))
-                }
-            }
-        })
-        .await?;
-        let (path, error) = match made {
-            Ok((made_container, made_folder)) => {
-                self.made_container = made_container;
-                self.made_folder = made_folder;
-                return Ok(made_folder);
-            }
-            Err(failed) => failed,
+        let levels = [
+            self.outer().to_path_buf(),
+            self.container.to_path_buf(),
+            self.folder.clone(),
+        ];
+        let (made, failure) = blocking(move || make_levels(&levels)).await?;
+        [self.made_outer, self.made_container, self.made_folder] = made;
+        let Some((path, error)) = failure else {
+            return Ok(self.made_folder);
         };
-        let why = if error.kind() == io::ErrorKind::PermissionDenied {
-            "permission denied. Check that you may write there".to_string()
-        } else {
-            error.to_string()
-        };
-        Err(bad_request(format!(
-            "Shipment could not make the folder {}: {why}",
-            path.display()
-        )))
+        Err(bad_request(match error {
+            None => is_a_file(&path),
+            Some(error) if error.kind() == io::ErrorKind::PermissionDenied => format!(
+                "Shipment could not make the folder {}: permission denied. Check that you may \
+                 write there",
+                path.display()
+            ),
+            Some(error) => format!(
+                "Shipment could not make the folder {}: {error}",
+                path.display()
+            ),
+        }))
     }
 
     /// Undoes the claim. It removes the folder only if this request made it, it is empty and no
-    /// worktree record is on it, and the branch only if it still points at its commit and no
-    /// worktree record is on it. Returns what is left in place.
+    /// worktree record is on it, then the two folders above it the same way, and the branch only
+    /// if it still points at its commit and no worktree record is on it. A link or file that took
+    /// the place of one of them is left and named. Returns what is left in place.
     async fn undo(&self) -> Vec<String> {
         let Ok(list) = self.main.worktrees().await else {
             return vec![self.folder_item(), RECORD.to_string(), self.branch_item()];
@@ -273,25 +285,33 @@ impl Claim<'_> {
         if record_here {
             left.push(self.folder_item());
             left.push(RECORD.to_string());
-        } else if self.made_folder {
-            let (folder, container, made_container) = (
-                self.folder.clone(),
-                self.container.to_path_buf(),
-                self.made_container,
-            );
-            let gone = blocking(move || {
-                let gone = match fs::remove_dir(&folder) {
-                    Ok(()) => true,
-                    Err(error) => error.kind() == io::ErrorKind::NotFound,
-                };
-                if gone && made_container {
-                    let _ = fs::remove_dir(&container);
+        } else {
+            let mut ours = Vec::new();
+            for (made, path) in [
+                (self.made_folder, self.folder.as_path()),
+                (self.made_container, self.container),
+                (self.made_outer, self.outer()),
+            ] {
+                if made {
+                    ours.push(path.to_path_buf());
                 }
-                gone
+            }
+            let folder = self.folder.clone();
+            let kept = blocking(move || {
+                for path in ours {
+                    match remove_empty_dir(&path) {
+                        Removal::Gone => {}
+                        Removal::Foreign => return Some(path),
+                        Removal::Kept => return (path == folder).then_some(path),
+                    }
+                }
+                None
             })
             .await;
-            if !matches!(gone, Ok(true)) {
-                left.push(self.folder_item());
+            match kept {
+                Ok(Some(path)) => left.push(format!("the folder {}", path.display())),
+                Ok(None) => {}
+                Err(_) => left.push(self.folder_item()),
             }
         }
         let used = list
@@ -315,7 +335,7 @@ impl Claim<'_> {
     async fn add(self) -> Result<Made> {
         let folder_arg = self.folder.to_string_lossy().into_owned();
         let args = ["worktree", "add", &folder_arg, &self.branch];
-        let ran = match run_changing(self.main.root(), &args, limit(GIT_LIMIT, GIT_LIMIT_VAR)).await
+        let ran = match run_changing(self.main.root(), &args, limit(ADD_LIMIT, GIT_LIMIT_VAR)).await
         {
             Ok(ran) => ran,
             Err(error) => {
@@ -332,7 +352,7 @@ impl Claim<'_> {
             path_key(Path::new(&worktree.path)) == key
                 && worktree.branch.as_deref() == Some(self.branch.as_str())
         });
-        let problem = match (ran, ours) {
+        let late = match (ran, ours) {
             (Ran::Done, true) => None,
             (Ran::Done, false) => {
                 return Err(self.refusal(
@@ -340,41 +360,34 @@ impl Claim<'_> {
                      this task's branch, so Shipment did not use it",
                 ))
             }
-            (Ran::Failed(reason), false) => {
+            (Ran::Failed(exit), false) => {
                 let mut left = self.undo().await;
                 left.extend(self.abandoned.iter().cloned());
-                let reason = format!("Git could not make the worktree: {reason}");
+                let reason = format!("Git could not make the worktree: {}", exit.git_reason());
                 return Err(bad_request(compose(&reason, &left)));
             }
             (Ran::TimedOut { stopped }, false) => {
-                let reason = format!(
-                    "Git took too long to make the worktree{}",
-                    stop_note(stopped)
-                );
-                return Err(self.refusal(&reason));
+                return Err(self.refusal(&took_too_long(stopped)));
             }
-            (Ran::Failed(reason), true) => Some(format!("failed ({reason})")),
-            (Ran::TimedOut { stopped }, true) => {
-                Some(format!("took too long{}", stop_note(stopped)))
-            }
+            (Ran::Failed(exit), true) => Some(Late {
+                git: format!("Git could not make the worktree: {}", exit.git_reason()),
+                hook: format!("failed ({})", exit.hook_reason()),
+            }),
+            (Ran::TimedOut { stopped }, true) => Some(Late {
+                git: took_too_long(stopped),
+                hook: format!("took too long{}", stop_note(stopped)),
+            }),
         };
-        // Git writes the new worktree's index once the folder is filled, just before the hook.
-        if problem.is_some() {
-            match self.has_index().await {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(self.refusal(
-                        "Git recorded the worktree but stopped before it filled the folder",
-                    ))
-                }
-                Err(_) => return Err(self.unanswered("where the worktree's index is")),
-            }
-        }
         let mut notes = Vec::new();
-        if let Some(problem) = problem {
-            notes.push(format!(
-                "The project's post-checkout hook {problem}. The worktree is ready"
-            ));
+        if let Some(late) = late {
+            // Git writes the new worktree's index once the folder is filled, just before the hook.
+            let Ok(files) = self.git_files().await else {
+                return Err(self.unanswered("where the worktree's own files are"));
+            };
+            if !files.index {
+                return Err(self.refusal(&late.git));
+            }
+            notes.push(self.hook_note(&late.hook, files.lock));
         }
         if !self.abandoned.is_empty() {
             notes.push(format!(
@@ -389,6 +402,23 @@ impl Claim<'_> {
         })
     }
 
+    /// What the user reads when the project's post-checkout hook failed or was stopped. The
+    /// folder is filled and its index written by then, so the project's files are in place.
+    fn hook_note(&self, how: &str, lock: Option<PathBuf>) -> String {
+        let mut note = format!(
+            "The project's files are in place, but its post-checkout hook {how}, so what the hook \
+             sets up may be missing or incomplete"
+        );
+        if let Some(lock) = lock {
+            note.push_str(&format!(
+                ". The hook left the file {} behind, and Git commands in this folder will fail \
+                 until that file is removed. Shipment did not remove it",
+                lock.display()
+            ));
+        }
+        note
+    }
+
     fn unanswered(&self, what: &str) -> AgentError {
         self.refusal(&format!(
             "Git did not answer when Shipment asked it {what}, so Shipment cannot tell what the \
@@ -396,21 +426,50 @@ impl Claim<'_> {
         ))
     }
 
-    /// Whether the new worktree's own index file exists. Git writes it once the folder is
-    /// filled, before the post-checkout hook runs. Git is asked where it is, because it renames
-    /// its record folder when the name is taken.
-    async fn has_index(&self) -> Result<bool> {
+    /// Whether the new worktree's own index file and `index.lock` exist. Git writes the index once
+    /// the folder is filled, before the post-checkout hook runs. Git is asked where they are,
+    /// because it renames its record folder when the name is taken.
+    async fn git_files(&self) -> Result<GitFiles> {
         let folder = Repository::at(self.folder.clone());
-        let (code, out, _) = folder
-            .answer(&["rev-parse", "--git-path", "index"], 4096, LOOKUP_TIMEOUT)
-            .await?;
-        let text = String::from_utf8_lossy(&out).trim().to_string();
-        if code != 0 || text.is_empty() {
+        let args = [
+            "rev-parse",
+            "--git-path",
+            "index",
+            "--git-path",
+            "index.lock",
+        ];
+        let (code, out, _) = folder.answer(&args, 4096, LOOKUP_TIMEOUT).await?;
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        let (Some(index), Some(lock), 0) = (lines.next(), lines.next(), code) else {
             return Err(internal("Git could not say where the index is"));
-        }
-        let index = self.folder.join(text);
-        blocking(move || index.is_file()).await
+        };
+        let (index, lock) = (self.folder.join(index), self.folder.join(lock));
+        blocking(move || GitFiles {
+            index: index.is_file(),
+            lock: lock.is_file().then_some(lock),
+        })
+        .await
     }
+}
+
+/// An add that failed or ran out of time after Git recorded the worktree: what to say if Git
+/// stopped before it filled the folder, and what to say if only the hook is left.
+struct Late {
+    git: String,
+    hook: String,
+}
+
+struct GitFiles {
+    index: bool,
+    lock: Option<PathBuf>,
+}
+
+fn took_too_long(stopped: bool) -> String {
+    format!(
+        "Git took too long to make the worktree{}",
+        stop_note(stopped)
+    )
 }
 
 /// How a timed out Git ended, said only as far as it is known.
@@ -419,6 +478,15 @@ fn stop_note(stopped: bool) -> &'static str {
         " and was stopped"
     } else {
         ", and Shipment could not confirm that it ended"
+    }
+}
+
+/// An error that also names what earlier, abandoned tries of this request left in place.
+fn with_left(error: AgentError, left: &[String]) -> AgentError {
+    if left.is_empty() {
+        error
+    } else {
+        AgentError::new(error.code, compose(&error.message, left))
     }
 }
 
@@ -438,12 +506,13 @@ async fn claim_branch(main: &Repository, branch: &str, commit: &str) -> Result<b
     let args = ["branch", branch, commit];
     match run_changing(main.root(), &args, limit(GIT_LIMIT, GIT_LIMIT_VAR)).await? {
         Ran::Done => Ok(true),
-        Ran::Failed(reason) => {
+        Ran::Failed(exit) => {
             if local_branches(main).await?.contains(&branch.to_lowercase()) {
                 Ok(false)
             } else {
                 Err(bad_request(format!(
-                    "Git could not make the branch {branch}: {reason}"
+                    "Git could not make the branch {branch}: {}",
+                    exit.git_reason()
                 )))
             }
         }
@@ -457,12 +526,66 @@ async fn claim_branch(main: &Repository, branch: &str, commit: &str) -> Result<b
 
 enum Ran {
     Done,
-    /// Git ended with an error; the text is its first error line.
-    Failed(String),
+    Failed(Exit),
     /// Git ran out of time. `stopped` is set only when ending it was confirmed.
     TimedOut {
         stopped: bool,
     },
+}
+
+/// How a Git that changes something ended with an error: its exit status as text, and the last
+/// lines it (and the hooks it started) wrote to their error output.
+struct Exit {
+    status: String,
+    lines: Vec<String>,
+}
+
+impl Exit {
+    /// `Process::exit_detail` gives " (status)" on its first line, then the output lines.
+    fn new(status: std::process::ExitStatus, detail: &str) -> Self {
+        Self {
+            status: status.to_string(),
+            lines: detail
+                .lines()
+                .skip(1)
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(String::from)
+                .collect(),
+        }
+    }
+
+    /// Git's own reason: its first `fatal:` or `error:` line, else its first line that is not a
+    /// hint or a progress line, else the exit status.
+    fn git_reason(&self) -> String {
+        let said = || {
+            self.lines
+                .iter()
+                .filter(|line| !line.starts_with("hint:") && !is_progress(line))
+        };
+        said()
+            .find(|line| line.starts_with("fatal:") || line.starts_with("error:"))
+            .or_else(|| said().next())
+            .unwrap_or(&self.status)
+            .clone()
+    }
+
+    /// The hook's own last line, which is the last one that is not Git's progress line, or the
+    /// exit status when the hook said nothing.
+    fn hook_reason(&self) -> String {
+        self.lines
+            .iter()
+            .rfind(|line| !is_progress(line))
+            .unwrap_or(&self.status)
+            .clone()
+    }
+}
+
+/// What `git worktree add` itself prints around the checkout and the hook.
+fn is_progress(line: &str) -> bool {
+    ["Preparing worktree", "HEAD is now at", "Updating files:"]
+        .iter()
+        .any(|start| line.starts_with(start))
 }
 
 /// Runs a git command that changes something, with a time limit. It gets no option or variable
@@ -488,7 +611,7 @@ async fn run_changing(cwd: &Path, args: &[&str], limit: Duration) -> Result<Ran>
     process.close_stdin();
     match tokio::time::timeout(limit, process.wait()).await {
         Ok(Ok(status)) if status.success() => Ok(Ran::Done),
-        Ok(Ok(_)) => Ok(Ran::Failed(why(&process.exit_detail().await))),
+        Ok(Ok(status)) => Ok(Ran::Failed(Exit::new(status, &process.exit_detail().await))),
         Ok(Err(error)) => Err(internal(error)),
         Err(_) => {
             let stopped = matches!(
@@ -500,20 +623,20 @@ async fn run_changing(cwd: &Path, args: &[&str], limit: Duration) -> Result<Ran>
     }
 }
 
-/// Git's own first error line from `text`, or its first line, or the exit status.
-fn why(text: &str) -> String {
-    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    let status = lines
-        .next()
-        .unwrap_or("")
-        .trim_matches(['(', ')'])
-        .to_string();
-    let rest: Vec<&str> = lines.collect();
-    let errors = |line: &&&str| line.starts_with("fatal:") || line.starts_with("error:");
-    rest.iter()
-        .find(errors)
-        .or_else(|| rest.iter().find(|line| !line.starts_with("hint:")))
-        .map_or(status, |line| (*line).to_string())
+/// The reason in the error output of a lookup (raw text, in English): Git's first `fatal:` or
+/// `error:` line, else its first line that is not a hint.
+fn lookup_reason(errors: &str) -> String {
+    let said = || {
+        errors
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("hint:"))
+    };
+    said()
+        .find(|line| line.starts_with("fatal:") || line.starts_with("error:"))
+        .or_else(|| said().next())
+        .unwrap_or("it gave no reason")
+        .to_string()
 }
 
 /// Checks that this is an ordinary work tree and returns the canonical shared Git folder. A
@@ -521,17 +644,19 @@ fn why(text: &str) -> String {
 async fn check_work_tree(found: &Repository, main_root: &Path) -> Result<PathBuf> {
     let work = found.root().to_path_buf();
     let dot_git = work.join(".git");
-    let (is_dir, text) = blocking({
+    let (meta, text) = blocking({
         let dot_git = dot_git.clone();
-        move || {
-            (
-                fs::symlink_metadata(&dot_git).map(|meta| meta.is_dir()),
-                fs::read_to_string(&dot_git),
-            )
-        }
+        move || (fs::symlink_metadata(&dot_git), fs::read_to_string(&dot_git))
     })
     .await?;
-    if !is_dir.map_err(internal)? {
+    let meta = meta.map_err(internal)?;
+    if meta.is_symlink() {
+        return Err(bad_request(format!(
+            "The .git of {} is a link, so Shipment will not make a worktree for it",
+            work.display()
+        )));
+    }
+    if !meta.is_dir() {
         let args = ["rev-parse", "--show-superproject-working-tree"];
         let (code, out, _) = found.answer(&args, 4096, LOOKUP_TIMEOUT).await?;
         if code == 0 && !out.trim_ascii().is_empty() {
@@ -544,9 +669,13 @@ async fn check_work_tree(found: &Repository, main_root: &Path) -> Result<PathBuf
         let git_folder = text.trim().strip_prefix("gitdir:").unwrap_or("").trim();
         let linked = Path::new(git_folder).parent().and_then(Path::file_name);
         if linked != Some("worktrees".as_ref()) {
+            let kept = if git_folder.is_empty() {
+                "kept in a way Shipment does not know".to_string()
+            } else {
+                format!("kept elsewhere ({git_folder})")
+            };
             return Err(bad_request(format!(
-                "The Git folder of {} is kept elsewhere ({git_folder}), so Shipment will not make \
-                 a worktree for it",
+                "The Git folder of {} is {kept}, so Shipment will not make a worktree for it",
                 work.display()
             )));
         }
@@ -568,7 +697,7 @@ async fn local_branches(main: &Repository) -> Result<HashSet<String>> {
     if code != 0 {
         return Err(internal(format!(
             "Git could not list the branches: {}",
-            why(&errors)
+            lookup_reason(&errors)
         )));
     }
     Ok(String::from_utf8_lossy(&out)
@@ -619,6 +748,97 @@ async fn folder_taken(folder: &Path, recorded: &Arc<HashSet<String>>) -> Result<
     })
     .await?
     .map_err(internal)
+}
+
+/// Refuses a folder where worktrees belong that is a file or a Git project of its own. A folder
+/// that is not there yet is fine, and so is one that is a link to a folder.
+async fn check_folders(folders: &[&Path]) -> Result<()> {
+    let folders: Vec<PathBuf> = folders.iter().map(|folder| folder.to_path_buf()).collect();
+    blocking(move || {
+        for folder in &folders {
+            match fs::metadata(folder) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(error) => {
+                    return Err(bad_request(format!(
+                        "Shipment could not look at {}: {error}",
+                        folder.display()
+                    )))
+                }
+                Ok(meta) if !meta.is_dir() => return Err(bad_request(is_a_file(folder))),
+                Ok(_) => {}
+            }
+            if fs::symlink_metadata(folder.join(".git")).is_ok() {
+                return Err(bad_request(format!(
+                    "{} is a Git project, so Shipment will not put worktrees inside it",
+                    folder.display()
+                )));
+            }
+        }
+        Ok(())
+    })
+    .await?
+}
+
+fn is_a_file(path: &Path) -> String {
+    format!(
+        "{} is a file, so Shipment cannot keep worktrees in it. Move or rename the file",
+        path.display()
+    )
+}
+
+/// Makes the three folders from the outside in, each only if it is missing. Returns which of
+/// them this call made, and the path that stopped it (with the error, or `None` for a file).
+/// A folder that vanishes between two steps, because another project's failed create removed
+/// it, is made again a few times; then it counts as made by this call only if this call made
+/// it again.
+fn make_levels(levels: &[PathBuf; 3]) -> ([bool; 3], Option<(PathBuf, Option<io::Error>)>) {
+    let mut made = [false; 3];
+    let (mut at, mut remakes) = (0, 0);
+    while at < levels.len() {
+        match fs::create_dir(&levels[at]) {
+            Ok(()) => made[at] = true,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                made[at] = false;
+                let folder = fs::metadata(&levels[at]).is_ok_and(|meta| meta.is_dir());
+                if !folder && at < 2 {
+                    return (made, Some((levels[at].clone(), None)));
+                }
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound && at > 0 && remakes < REMAKE_LIMIT =>
+            {
+                remakes += 1;
+                made[at - 1] = false;
+                at -= 1;
+                continue;
+            }
+            Err(error) => return (made, Some((levels[at].clone(), Some(error)))),
+        }
+        at += 1;
+    }
+    (made, None)
+}
+
+enum Removal {
+    Gone,
+    /// Still there, for example because it is not empty.
+    Kept,
+    /// A link or a file is there instead of a folder.
+    Foreign,
+}
+
+/// Removes an empty, real folder (never recursively, never a link).
+fn remove_empty_dir(path: &Path) -> Removal {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Removal::Gone,
+        Err(_) => Removal::Kept,
+        Ok(meta) if meta.is_symlink() || !meta.is_dir() => Removal::Foreign,
+        Ok(_) => match fs::remove_dir(path) {
+            Ok(()) => Removal::Gone,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Removal::Gone,
+            Err(_) => Removal::Kept,
+        },
+    }
 }
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
@@ -741,6 +961,7 @@ mod tests {
             commit,
             folder,
             container,
+            made_outer: false,
             made_container: true,
             made_folder: true,
             abandoned: Vec::new(),
