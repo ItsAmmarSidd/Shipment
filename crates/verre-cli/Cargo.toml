@@ -13,6 +13,7 @@ claude = ["verre-core/claude"]
 codex = ["verre-core/codex"]
 acp = ["verre-core/acp"]
 antigravity-store = ["verre-core/antigravity-store"]
+dev-flags = ["verre-core/dev-flags"]
 
 [[bin]]
 name = "verre"
