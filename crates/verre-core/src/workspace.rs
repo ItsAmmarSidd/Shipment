@@ -12,7 +12,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use verre_agent_api::Result;
 use verre_proto::rpc::{
     FilePreviewContent, GitDiffResult, GitFileChange, GitStatusResult, OpenExternalParams,
-    OpenTarget, WorkspaceFileResult, WorktreeInfo, WorktreesResult,
+    OpenTarget, WorkspaceFileResult, WorktreeInfo, WorktreeRemovalCheck, WorktreeRemoveResult,
+    WorktreesResult,
 };
 
 use crate::{bad_request, files, internal};
@@ -417,7 +418,9 @@ pub(crate) async fn create_worktree(cwd: &Path, title: &str) -> Result<(PathBuf,
     if folder.exists() {
         let _ = fs::remove_dir_all(&folder);
     }
-    main.succeeds(&["worktree", "prune"]).await;
+    // Only this folder's record: `worktree prune` would also forget worktrees on a missing drive.
+    main.succeeds(&["worktree", "remove", "--force", &folder_arg])
+        .await;
     if main.branch_exists(&branch).await {
         main.succeeds(&["branch", "-D", &branch]).await;
     }
@@ -428,6 +431,394 @@ pub(crate) async fn create_worktree(cwd: &Path, title: &str) -> Result<(PathBuf,
         Err(error) => Err(error),
         _ => Err(bad_request("Git could not create the worktree")),
     }
+}
+
+const WORKTREE_STATUS_TIMEOUT: Duration = Duration::from_secs(60);
+const WORKTREE_FORGET_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Whether `child` is `folder` or lies inside it. `folder` must already be canonical. When the
+/// two cannot be compared reliably the answer is "inside", so callers refuse.
+pub(crate) fn is_inside(child: &Path, folder: &Path) -> bool {
+    if let Ok(resolved) = fs::canonicalize(child) {
+        return resolved.starts_with(folder);
+    }
+    match (files::lexical(child), files::lexical(folder)) {
+        (Some(child), Some(folder)) => child.starts_with(&folder),
+        _ => true,
+    }
+}
+
+/// A symbolic link, or on Windows any reparse point such as a junction.
+fn is_link(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Everything the removal check learned about a folder. `blocked` is the first rule that
+/// refuses it; the other fields are only filled in once the folder is a registered worktree.
+struct Inspection {
+    canon: PathBuf,
+    main_root: Option<PathBuf>,
+    blocked: Option<String>,
+    changed: u32,
+    branch: Option<String>,
+    merged: bool,
+}
+
+impl Inspection {
+    fn refused(canon: PathBuf, reason: &str) -> Self {
+        Self {
+            canon,
+            main_root: None,
+            blocked: Some(reason.to_string()),
+            changed: 0,
+            branch: None,
+            merged: false,
+        }
+    }
+
+    fn verdict(&self) -> WorktreeRemovalCheck {
+        WorktreeRemovalCheck {
+            blocked_reason: self.blocked.clone(),
+            changed_files: self.changed,
+            branch: self.branch.clone(),
+            branch_merged: self.merged,
+        }
+    }
+}
+
+const NOT_A_WORKTREE: &str =
+    "This folder is not a worktree that Git knows about, so it cannot be deleted from here.";
+
+/// Paths of worktrees that Git has locked, from `git worktree list --porcelain -z`.
+fn locked_worktrees(data: &[u8]) -> Vec<PathBuf> {
+    let mut locked = Vec::new();
+    let mut current: Option<PathBuf> = None;
+    for field in data.split(|byte| *byte == 0) {
+        if let Some(path) = field.strip_prefix(b"worktree ") {
+            current = Some(PathBuf::from(String::from_utf8_lossy(path).as_ref()));
+        } else if field == b"locked" || field.starts_with(b"locked ") {
+            locked.extend(current.clone());
+        }
+    }
+    locked
+}
+
+/// Number of changed paths in `git status --porcelain=v1 -z` output. A rename or copy is one
+/// change although git prints two paths for it.
+fn count_changes(data: &[u8]) -> u32 {
+    let mut records = data.split(|byte| *byte == 0);
+    let mut count = 0;
+    while let Some(record) = records.next().filter(|record| record.len() > 3) {
+        if record[..2].contains(&b'R') || record[..2].contains(&b'C') {
+            records.next();
+        }
+        count += 1;
+    }
+    count
+}
+
+async fn inspect(
+    path: &Path,
+    user_home: &Path,
+    data_root: &Path,
+    live: &(dyn Fn(&Path) -> bool + Sync),
+) -> Result<Inspection> {
+    let plain = path.to_path_buf();
+    if !path.is_absolute() || is_link(path) {
+        return Ok(Inspection::refused(plain, NOT_A_WORKTREE));
+    }
+    let Ok(canon) = fs::canonicalize(path) else {
+        return Ok(Inspection::refused(plain, NOT_A_WORKTREE));
+    };
+    if !canon.is_dir() {
+        return Ok(Inspection::refused(canon, NOT_A_WORKTREE));
+    }
+    if canon.parent().is_none() {
+        return Ok(Inspection::refused(
+            canon,
+            "This is a whole drive or the top of the file system, so it can never be deleted from here.",
+        ));
+    }
+    for protected in [user_home, data_root] {
+        let holds_it = match fs::canonicalize(protected) {
+            Ok(resolved) => resolved.starts_with(&canon),
+            Err(_) => match (files::lexical(protected), files::lexical(&canon)) {
+                (Some(protected), Some(folder)) => protected.starts_with(&folder),
+                _ => false,
+            },
+        };
+        if holds_it {
+            return Ok(Inspection::refused(
+                canon,
+                "This is your home folder, or it holds your home folder or Shipment's own data, so it can never be deleted from here.",
+            ));
+        }
+    }
+
+    let here = files::display_path(canon.clone());
+    let Some(repo) = Repository::discover(&here).await? else {
+        return Ok(Inspection::refused(canon, NOT_A_WORKTREE));
+    };
+    let listed = repo.worktrees().await?;
+    let Some(main_root) = listed.main_root.as_deref().map(PathBuf::from) else {
+        return Ok(Inspection::refused(canon, NOT_A_WORKTREE));
+    };
+    if fs::canonicalize(&main_root).is_ok_and(|main| main == canon) {
+        return Ok(Inspection::refused(
+            canon,
+            "This is the project's main folder, not a task worktree, so it can never be deleted from here.",
+        ));
+    }
+    let matches = |info: &WorktreeInfo| {
+        !info.is_main && fs::canonicalize(&info.path).is_ok_and(|listed| listed == canon)
+    };
+    let Some(entry) = listed.worktrees.iter().find(|info| matches(info)) else {
+        return Ok(Inspection::refused(canon, NOT_A_WORKTREE));
+    };
+    let mut inspection = Inspection {
+        canon: canon.clone(),
+        main_root: Some(main_root.clone()),
+        blocked: None,
+        changed: 0,
+        branch: entry.branch.clone(),
+        merged: false,
+    };
+    let main = Repository {
+        root: main_root,
+        config: Vec::new(),
+    };
+
+    let mut worktree = Repository {
+        root: here,
+        config: Vec::new(),
+    };
+    worktree.disable_filters().await?;
+    let (ok, status) = worktree
+        .run_status(
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            usize::MAX,
+            WORKTREE_STATUS_TIMEOUT,
+        )
+        .await?
+        .ok_or_else(|| internal("Git is not available"))?;
+    if !ok {
+        return Err(bad_request(
+            "Git could not tell what changed in this worktree, so nothing was deleted.",
+        ));
+    }
+    inspection.changed = count_changes(&status.data);
+
+    if let Some(branch) = &entry.branch {
+        inspection.merged = main
+            .succeeds(&[
+                "merge-base",
+                "--is-ancestor",
+                &format!("refs/heads/{branch}"),
+                "HEAD",
+            ])
+            .await;
+    }
+
+    let nested = listed
+        .worktrees
+        .iter()
+        .any(|info| !matches(info) && is_inside(Path::new(&info.path), &canon));
+    let locked = match main
+        .run(&["worktree", "list", "--porcelain", "-z"], usize::MAX)
+        .await?
+    {
+        Some(output) => locked_worktrees(&output.data)
+            .iter()
+            .any(|path| fs::canonicalize(path).is_ok_and(|locked| locked == canon)),
+        None => true,
+    };
+    let has_submodules = match worktree
+        .run(&["rev-parse", "--absolute-git-dir"], usize::MAX)
+        .await?
+    {
+        Some(dir) => Path::new(dir.line()).join("modules").exists(),
+        None => true,
+    };
+
+    inspection.blocked = if nested {
+        Some("This folder holds another worktree, so deleting it would delete that one too. Delete the inner worktree first.".to_string())
+    } else if locked {
+        Some("Git has locked this worktree, so it cannot be deleted from here.".to_string())
+    } else if has_submodules {
+        Some("This worktree has its own copies of submodules, which Shipment cannot delete without risking their work.".to_string())
+    } else if live(&canon) {
+        Some("An agent is still running in this worktree. Stop or close it first, then delete the worktree.".to_string())
+    } else if entry.branch.is_none() {
+        let reachable = match entry.head.as_deref() {
+            Some(head) => main
+                .run(
+                    &[
+                        "for-each-ref",
+                        "--contains",
+                        head,
+                        "--format=%(refname)",
+                        "refs/heads",
+                    ],
+                    usize::MAX,
+                )
+                .await?
+                .is_some_and(|found| !found.data.is_empty()),
+            None => false,
+        };
+        (!reachable).then(|| {
+            "This worktree is not on a branch and its latest commit is not on any branch, so deleting it could lose that work.".to_string()
+        })
+    } else {
+        None
+    };
+    Ok(inspection)
+}
+
+pub(crate) async fn check_worktree_removal(
+    path: &Path,
+    user_home: &Path,
+    data_root: &Path,
+    live: &(dyn Fn(&Path) -> bool + Sync),
+) -> Result<WorktreeRemovalCheck> {
+    Ok(inspect(path, user_home, data_root, live).await?.verdict())
+}
+
+fn clear_readonly(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if is_link(path) {
+        return;
+    }
+    if meta.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                clear_readonly(&entry.path());
+            }
+        }
+    }
+    let mut permissions = meta.permissions();
+    if permissions.readonly() {
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        let _ = fs::set_permissions(path, permissions);
+    }
+}
+
+fn count_left(path: &Path) -> u32 {
+    if is_link(path) {
+        return 1;
+    }
+    let mut count = 1;
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                count += count_left(&entry.path());
+            }
+        }
+    }
+    count
+}
+
+pub(crate) async fn remove_worktree(
+    path: &Path,
+    confirmed_changed_files: u32,
+    user_home: &Path,
+    data_root: &Path,
+    live: &(dyn Fn(&Path) -> bool + Sync),
+) -> Result<WorktreeRemoveResult> {
+    let first = inspect(path, user_home, data_root, live).await?;
+    if let Some(reason) = first.blocked {
+        return Err(bad_request(reason));
+    }
+    if first.changed != confirmed_changed_files {
+        return Err(bad_request(format!(
+            "This worktree now has {} changed files, but you confirmed {}. Nothing was deleted; look at the list again and confirm.",
+            first.changed, confirmed_changed_files
+        )));
+    }
+    // The check runs again right before the delete, so the folder must still be the same
+    // registered worktree with the same changes and nothing running in it.
+    let second = inspect(path, user_home, data_root, live).await?;
+    if second.blocked.is_some()
+        || second.canon != first.canon
+        || second.changed != first.changed
+        || second.branch != first.branch
+    {
+        return Err(bad_request(
+            "This worktree changed while it was being checked, so nothing was deleted. Try again.",
+        ));
+    }
+    let (Some(main_root), target) = (second.main_root.clone(), second.canon.clone()) else {
+        return Err(bad_request(NOT_A_WORKTREE));
+    };
+    let main = Repository {
+        root: main_root,
+        config: Vec::new(),
+    };
+    let branch = second.branch.clone();
+
+    clear_readonly(&target);
+    if let Err(error) = fs::remove_dir_all(&target) {
+        let left = count_left(&target);
+        return Err(internal(format!(
+            "Could not delete the whole folder ({error}). About {left} items are still in {}. The branch was kept. Close anything that is using those files and try again.",
+            files::display_path(target).display()
+        )));
+    }
+
+    // The folder is gone, so this drops only its own record. `worktree prune` would also forget
+    // other worktrees whose folder is missing for now, for example on an unplugged drive.
+    let record = files::display_path(target.clone())
+        .to_string_lossy()
+        .into_owned();
+    let forgotten = matches!(
+        main.run_status(
+            &["worktree", "remove", "--force", &record],
+            usize::MAX,
+            WORKTREE_FORGET_TIMEOUT
+        )
+        .await,
+        Ok(Some((true, _)))
+    );
+    let mut result = WorktreeRemoveResult {
+        branch: branch.clone(),
+        branch_deleted: false,
+        branch_kept_reason: None,
+    };
+    let Some(branch) = branch else {
+        return Ok(result);
+    };
+    if !forgotten {
+        result.branch_kept_reason = Some(format!(
+            "The folder is gone, but Git could not tidy its records, so the branch {branch} was kept."
+        ));
+    } else if !second.merged {
+        result.branch_kept_reason = Some(format!(
+            "The branch {branch} has work that is not in the main folder's branch yet, so it was kept. Merge it, or delete it yourself when you no longer need it."
+        ));
+    } else if main.succeeds(&["branch", "-d", &branch]).await {
+        result.branch_deleted = true;
+    } else {
+        result.branch_kept_reason = Some(format!(
+            "Git would not delete the branch {branch}, so it was kept."
+        ));
+    }
+    Ok(result)
 }
 
 pub async fn git_status(cwd: &Path) -> Result<GitStatusResult> {
@@ -1810,6 +2201,89 @@ mod tests {
         assert_eq!(
             open_external(blocked_exe, Some("system")).unwrap_err().code,
             ErrorCode::BadRequest
+        );
+    }
+    #[test]
+    fn counts_a_rename_as_one_change() {
+        let data = b"R  new.txt\0old.txt\0 M a.txt\0?? b.txt\0";
+        assert_eq!(count_changes(data), 3);
+        assert_eq!(count_changes(b""), 0);
+    }
+
+    #[tokio::test]
+    async fn detached_worktree_off_every_branch_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = files::display_path(fs::canonicalize(temp.path()).unwrap());
+        let main = base.join("main");
+        fs::create_dir(&main).unwrap();
+        git(&main, &["init", "--initial-branch=trunk"]);
+        let commit = |message: &str| {
+            git(
+                &main,
+                &[
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    message,
+                ],
+            )
+        };
+        commit("one");
+        let home = base.join("home");
+        fs::create_dir(&home).unwrap();
+        let data = base.join("data");
+        let none = |_: &Path| false;
+
+        let reachable = base.join("reachable");
+        git(
+            &main,
+            &["worktree", "add", "--detach", reachable.to_str().unwrap()],
+        );
+        let check = check_worktree_removal(&reachable, &home, &data, &none)
+            .await
+            .unwrap();
+        assert_eq!(check.blocked_reason, None);
+        assert_eq!(check.branch, None);
+        assert!(!check.branch_merged);
+
+        let stray = base.join("stray");
+        git(
+            &main,
+            &["worktree", "add", "--detach", stray.to_str().unwrap()],
+        );
+        git(
+            &stray,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "stray",
+            ],
+        );
+        let check = check_worktree_removal(&stray, &home, &data, &none)
+            .await
+            .unwrap();
+        assert!(check.blocked_reason.is_some());
+        let err = remove_worktree(&stray, 0, &home, &data, &none)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert!(stray.is_dir());
+        git(
+            &main,
+            &["worktree", "remove", "--force", stray.to_str().unwrap()],
+        );
+        git(
+            &main,
+            &["worktree", "remove", "--force", reachable.to_str().unwrap()],
         );
     }
 }

@@ -486,10 +486,15 @@ async fn call(
             worktrees_available()?;
             output(core.create_worktree(parse(params)?).await?)
         }
-        "workspace.checkWorktreeRemoval" | "workspace.removeWorktree" => {
+        "workspace.checkWorktreeRemoval" => {
             client.desktop()?;
             worktrees_available()?;
-            Err(bad_request("Removing a worktree is not available yet"))
+            output(core.check_worktree_removal(parse(params)?).await?)
+        }
+        "workspace.removeWorktree" => {
+            client.desktop()?;
+            worktrees_available()?;
+            output(core.remove_worktree(parse(params)?).await?)
         }
         "workspace.openExternal" => {
             client.desktop()?;

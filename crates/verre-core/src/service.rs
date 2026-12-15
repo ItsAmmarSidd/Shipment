@@ -232,6 +232,33 @@ impl Core {
         })
     }
 
+    pub async fn check_worktree_removal(
+        &self,
+        params: WorktreePathParams,
+    ) -> Result<WorktreeRemovalCheck> {
+        workspace::check_worktree_removal(
+            Path::new(params.path.trim()),
+            self.home.user_home(),
+            self.home.root(),
+            &|folder| self.sessions.live_cwd_inside(folder),
+        )
+        .await
+    }
+
+    pub async fn remove_worktree(
+        &self,
+        params: WorktreeRemoveParams,
+    ) -> Result<WorktreeRemoveResult> {
+        workspace::remove_worktree(
+            Path::new(params.path.trim()),
+            params.confirmed_changed_files,
+            self.home.user_home(),
+            self.home.root(),
+            &|folder| self.sessions.live_cwd_inside(folder),
+        )
+        .await
+    }
+
     pub(crate) async fn read_workspace_file(
         &self,
         params: WorkspaceFileParams,

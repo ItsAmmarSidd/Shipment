@@ -832,3 +832,34 @@ impl Client {
         }
     }
 }
+
+#[test]
+fn s4d_ac1_other_worktree_on_a_missing_drive_keeps_its_record() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    let env = env(&scratch);
+    let gone = env.create(&project, "Fix cart total");
+    let away = env.create(&project, "Kept elsewhere");
+    // Moving the folder stands in for a drive that is unplugged right now.
+    let parked = scratch_sibling(&away.path);
+    fs::rename(&away.path, &parked).unwrap();
+
+    let removed = env.remove(&gone.path, 0).expect("remove");
+
+    assert!(removed.branch_deleted);
+    assert!(!Path::new(&gone.path).exists());
+    fs::rename(&parked, &away.path).unwrap();
+    let listed = git(&project, &["worktree", "list", "--porcelain"]);
+    assert!(
+        listed.contains(&format!("branch refs/heads/{}", away.branch)),
+        "the other worktree lost its record: {listed}"
+    );
+}
+
+fn scratch_sibling(path: &str) -> PathBuf {
+    let path = Path::new(path);
+    path.with_file_name(format!(
+        "{}-parked",
+        path.file_name().unwrap().to_string_lossy()
+    ))
+}
