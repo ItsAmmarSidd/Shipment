@@ -76,6 +76,12 @@ import type { VoiceTranscribeResult } from "./bindings/VoiceTranscribeResult";
 import type { WorkspaceFileParams } from "./bindings/WorkspaceFileParams";
 import type { WorkspaceFileResult } from "./bindings/WorkspaceFileResult";
 import type { WorkspacePathParams } from "./bindings/WorkspacePathParams";
+import type { WorktreeCreateParams } from "./bindings/WorktreeCreateParams";
+import type { WorktreeCreateResult } from "./bindings/WorktreeCreateResult";
+import type { WorktreePathParams } from "./bindings/WorktreePathParams";
+import type { WorktreeRemovalCheck } from "./bindings/WorktreeRemovalCheck";
+import type { WorktreeRemoveParams } from "./bindings/WorktreeRemoveParams";
+import type { WorktreeRemoveResult } from "./bindings/WorktreeRemoveResult";
 import type { WorktreesResult } from "./bindings/WorktreesResult";
 
 export const PROTOCOL_VERSION = 1;
@@ -120,6 +126,9 @@ export interface Methods {
   "workspace.gitDiff": [GitDiffParams, GitDiffResult];
   "workspace.readFile": [WorkspaceFileParams, WorkspaceFileResult];
   "workspace.worktrees": [WorkspacePathParams, WorktreesResult];
+  "workspace.createWorktree": [WorktreeCreateParams, WorktreeCreateResult];
+  "workspace.checkWorktreeRemoval": [WorktreePathParams, WorktreeRemovalCheck];
+  "workspace.removeWorktree": [WorktreeRemoveParams, WorktreeRemoveResult];
   "workspace.openExternal": [OpenExternalParams, Empty];
   "app.notify": [NotifyParams, Empty];
   "app.setBadge": [BadgeParams, Empty];

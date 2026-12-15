@@ -220,6 +220,45 @@ impl Core {
         repo.worktrees().await
     }
 
+    pub async fn create_worktree(
+        &self,
+        params: WorktreeCreateParams,
+    ) -> Result<WorktreeCreateResult> {
+        let (path, branch) =
+            workspace::create_worktree(Path::new(params.cwd.trim()), &params.title).await?;
+        Ok(WorktreeCreateResult {
+            path: path.to_string_lossy().into_owned(),
+            branch,
+        })
+    }
+
+    pub async fn check_worktree_removal(
+        &self,
+        params: WorktreePathParams,
+    ) -> Result<WorktreeRemovalCheck> {
+        workspace::check_worktree_removal(
+            Path::new(params.path.trim()),
+            self.home.user_home(),
+            self.home.root(),
+            &|folder| self.sessions.live_cwd_inside(folder),
+        )
+        .await
+    }
+
+    pub async fn remove_worktree(
+        &self,
+        params: WorktreeRemoveParams,
+    ) -> Result<WorktreeRemoveResult> {
+        workspace::remove_worktree(
+            Path::new(params.path.trim()),
+            params.confirmed_changed_files,
+            self.home.user_home(),
+            self.home.root(),
+            &|folder| self.sessions.live_cwd_inside(folder),
+        )
+        .await
+    }
+
     pub(crate) async fn read_workspace_file(
         &self,
         params: WorkspaceFileParams,

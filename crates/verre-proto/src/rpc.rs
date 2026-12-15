@@ -766,6 +766,63 @@ pub struct WorktreesResult {
     pub worktrees: Vec<WorktreeInfo>,
 }
 
+/// Start a task in a new Git worktree beside the project. Desktop only.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorktreeCreateParams {
+    /// Any folder inside the project.
+    pub cwd: String,
+    /// The task title; the branch name is made from it without asking a model.
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorktreeCreateResult {
+    pub path: String,
+    pub branch: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorktreePathParams {
+    pub path: String,
+}
+
+/// What deleting a worktree would do. Read-only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorktreeRemovalCheck {
+    /// Why this folder can never be deleted from here, or why not now (an agent is running in it).
+    pub blocked_reason: Option<String>,
+    pub changed_files: u32,
+    pub branch: Option<String>,
+    pub branch_merged: bool,
+}
+
+/// Delete a worktree. Desktop only.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorktreeRemoveParams {
+    pub path: String,
+    /// The changed-file count the user saw and confirmed; the core refuses if it differs.
+    pub confirmed_changed_files: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorktreeRemoveResult {
+    pub branch: Option<String>,
+    pub branch_deleted: bool,
+    pub branch_kept_reason: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]

@@ -175,6 +175,23 @@ impl Sessions {
             state.summary.agent_id == agent_id && state.session.is_some()
         })
     }
+
+    /// Whether any live session runs in `folder` (canonical) or below it.
+    pub(crate) fn live_cwd_inside(&self, folder: &Path) -> bool {
+        let cwds: Vec<String> = self
+            .0
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|thread| {
+                let state = thread.state.lock().unwrap();
+                state.session.as_ref()?;
+                state.summary.cwd.clone()
+            })
+            .collect();
+        cwds.iter()
+            .any(|cwd| crate::workspace::is_inside(Path::new(cwd), folder))
+    }
 }
 
 impl Core {
