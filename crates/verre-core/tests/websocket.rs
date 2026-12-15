@@ -578,6 +578,24 @@ async fn exercise(path: &Path, cwd: &Path, fake_bin: &Path, marker_port: u16) {
             .len(),
         2
     );
+    let guarded = worktree_fixture();
+    let worktree_requests = |guarded: &WorktreeFixture| {
+        [
+            (
+                "workspace.createWorktree",
+                json!({"cwd": guarded.project, "title": "Fix cart total"}),
+            ),
+            (
+                "workspace.checkWorktreeRemoval",
+                json!({"path": guarded.worktree}),
+            ),
+            (
+                "workspace.removeWorktree",
+                json!({"path": guarded.worktree, "confirmedChangedFiles": 0}),
+            ),
+        ]
+    };
+    let guarded_before = tree(&guarded.base);
     for (method, params) in [
         ("remote.set", settings.clone()),
         ("remote.createPairing", json!({})),
@@ -617,6 +635,30 @@ async fn exercise(path: &Path, cwd: &Path, fake_bin: &Path, marker_port: u16) {
             "unauthorized"
         );
     }
+    // A paired device may never create, check or delete a worktree.
+    for (method, params) in worktree_requests(&guarded) {
+        assert_eq!(
+            remote.request(method, params).await["error"]["code"],
+            "unauthorized",
+            "{method} must be refused for a paired device"
+        );
+    }
+    // With the development flag off, the desktop is refused too. The flag is never switched on
+    // here: its id and variable are named only in the central lists.
+    if !verre_core::flags::enabled(verre_core::flags::Flag::M0Worktree) {
+        for (method, params) in worktree_requests(&guarded) {
+            assert_eq!(
+                first.request(method, params).await["error"]["code"],
+                "bad_request",
+                "{method} must be refused on the desktop while the flag is off"
+            );
+        }
+    }
+    assert_eq!(
+        tree(&guarded.base),
+        guarded_before,
+        "a refused worktree request changed the project"
+    );
     let encode_q = |text: &str| -> String {
         text.bytes()
             .map(|b| match b {
@@ -2127,6 +2169,90 @@ async fn http(
         headers: headers.to_owned(),
         raw_body: body.to_owned(),
         body: serde_json::from_str(body).unwrap_or(Value::Null),
+    }
+}
+
+/// A throwaway project with one extra worktree, to prove the refused worktree requests change
+/// nothing. It lives outside the exercise's folder, which must end exactly as it began.
+struct WorktreeFixture {
+    _dir: tempfile::TempDir,
+    base: std::path::PathBuf,
+    project: std::path::PathBuf,
+    worktree: std::path::PathBuf,
+}
+
+impl Drop for WorktreeFixture {
+    fn drop(&mut self) {
+        fn unlock(path: &Path) {
+            if let Ok(entries) = fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        unlock(&path);
+                    }
+                    if let Ok(meta) = fs::metadata(&path) {
+                        let mut permissions = meta.permissions();
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        permissions.set_readonly(false);
+                        let _ = fs::set_permissions(&path, permissions);
+                    }
+                }
+            }
+        }
+        unlock(&self.base);
+    }
+}
+
+fn worktree_fixture() -> WorktreeFixture {
+    let dir = tempfile::tempdir().unwrap();
+    let canonical = dir.path().canonicalize().unwrap();
+    let base = match canonical
+        .to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+    {
+        Some(plain) => std::path::PathBuf::from(plain),
+        None => canonical,
+    };
+    let project = base.join("guarded");
+    let worktree = base.join("guarded-worktrees").join("existing");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("hello.txt"), "hello\n").unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&project)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .expect("git must be installed to run these tests");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "first"]);
+    git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feature/existing",
+        &worktree.to_string_lossy().replace('\\', "/"),
+        "HEAD",
+    ]);
+    WorktreeFixture {
+        _dir: dir,
+        base,
+        project,
+        worktree,
     }
 }
 
