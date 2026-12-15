@@ -174,7 +174,14 @@ async fn background_work_spans_turns() {
 
     process.send_line("stop").await.unwrap();
     assert_eq!(line(&mut stdout).await, "stopped");
-    assert_eq!(process.background_processes(), 0);
+    // Windows can list a process in its job for a moment after it has been waited for.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while process.background_processes() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a stopped process must leave the background count");
     assert!(process.stop().await.unwrap().success());
 }
 
