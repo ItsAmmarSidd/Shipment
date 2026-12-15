@@ -1,6 +1,20 @@
 //! M0-P3: the core starts a task in its own new Git worktree beside the project, without touching
 //! the main folder, and refuses plainly when the folder is not a Git project.
 //!
+//! Third round (design-worktree-create-3). Creating is one plain `git worktree add <folder>
+//! <branch>` after Shipment has claimed the branch (a new branch at the current commit) and made
+//! its own new empty folder. Nothing else may differ from what a plain `git worktree add` does
+//! for hooks, filters, submodules and sparse checkout. The outcome is read from Git's record: the
+//! worktree record at our folder on our branch, and the index file of that worktree. Undo removes
+//! only an empty folder this request made, an empty container it made, and our branch while it
+//! has not moved and no worktree record is on it; whatever stays is named in the error or, when
+//! the create goes on under the next number, in the warning.
+//!
+//! The tests that need a misbehaving Git run again in a child process whose PATH starts with a
+//! stand-in `git` (see the stand-in section). Assumptions for the builder: A1 is the environment
+//! variable `SHIPMENT_WORKTREE_GIT_TIMEOUT_MS` (a limit in milliseconds for every Git call that
+//! changes something, honoured by builds with debug assertions) and A2 is
+//! `SHIPMENT_WORKTREE_LOCK_WAIT_MS` (how long a create waits for another create in the project).
 //! The request gate (flag off, paired device) lives in the request handler and is checked by
 //! reading it, not here.
 
@@ -530,10 +544,15 @@ fn s4a_repair_claim_many_creates_at_once_never_damage_each_other() {
 //   group|subcommand|needle|when|action|arg1|arg2|times
 //
 // when: before | after | instead. action: fail (exit 128), hang (until the caller kills it),
-// write (file arg1 gets text arg2), foreign-add (another program registers its own worktree,
-// on branch arg1, at the folder of a `git worktree add` call, and puts theirs.txt in it).
-// In arg1 and arg2, $FOLDER is the folder of a `git worktree add` call. The stand-in writes only
-// below the scratch folder the test names in `scope`.
+// write (file arg1 gets text arg2), mkdir (folder arg1 is made), foreign-add (another program
+// registers its own worktree, on branch arg1, at the folder of a `git worktree add` call, and puts
+// theirs.txt in it), elsewhere (another program checks the branch of a `git worktree add` call
+// out at folder arg1), vanish (the stand-in git renames itself, so git cannot be started from
+// its path any more).
+// In arg1 and arg2, $FOLDER is the folder and $BRANCH the branch of a `git worktree add` call,
+// $PROJECT is the project and $WORKTREES its sibling folder for worktrees. A group whose name
+// starts with `late-` applies only after a `git worktree add` call has finished. The stand-in
+// writes only below the scratch folder the test names in `scope`.
 
 const STAND_IN_SOURCE: &str = r##"
 use std::{
@@ -620,9 +639,13 @@ fn expand(text: &str, args: &[String], wd: &Path, dir: &Path) -> String {
     } else {
         String::new()
     };
+    let branch = args.last().cloned().unwrap_or_default();
     let project = fs::read_to_string(dir.join("project")).unwrap_or_default();
+    let worktrees = format!("{}-worktrees", project.trim());
     text.replace("$FOLDER", &folder)
+        .replace("$BRANCH", &branch)
         .replace("$WORKDIR", &wd.to_string_lossy())
+        .replace("$WORKTREES", &worktrees)
         .replace("$PROJECT", project.trim())
 }
 
@@ -657,6 +680,42 @@ fn act(rule: &Rule, args: &[String], wd: &Path, dir: &Path, real: &str) {
             if fs::write(&a1, a2.as_bytes()).is_err() {
                 eprintln!("stand-in: could not write {a1}");
                 exit(98);
+            }
+        }
+        "mkdir" => {
+            if !in_scope(&a1, dir) {
+                eprintln!("stand-in: refusing to make a folder outside the scratch area: {a1}");
+                exit(99);
+            }
+            if fs::create_dir_all(&a1).is_err() {
+                eprintln!("stand-in: could not make {a1}");
+                exit(98);
+            }
+        }
+        "elsewhere" => {
+            let project = expand("$PROJECT", args, wd, dir);
+            if !in_scope(&a1, dir) || !in_scope(&project, dir) {
+                eprintln!("stand-in: refusing to add a worktree outside the scratch area");
+                exit(99);
+            }
+            let made = Command::new(real)
+                .args(["-C", project.as_str(), "worktree", "add", "-q", a1.as_str(), a2.as_str()])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !made {
+                eprintln!("stand-in: the branch could not be checked out elsewhere");
+                exit(97);
+            }
+        }
+        "vanish" => {
+            if let Ok(me) = env::current_exe() {
+                let mut moved = me.clone().into_os_string();
+                moved.push(".moved");
+                if fs::rename(&me, PathBuf::from(moved)).is_err() {
+                    eprintln!("stand-in: could not move itself away");
+                    exit(96);
+                }
             }
         }
         "foreign-add" => {
@@ -703,6 +762,9 @@ fn main() {
                 if !(rule.sub == "*" || rule.sub == args[at]) || !needle_found {
                     continue;
                 }
+                if rule.group.starts_with("late-") && !dir.join("added").exists() {
+                    continue;
+                }
                 let counter = dir.join(format!("fired-{}", rule.group));
                 let seen: u32 = fs::read_to_string(&counter).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
                 if seen >= rule.times {
@@ -725,6 +787,11 @@ fn main() {
     }
     let status = Command::new(&real).args(&args).status();
     let code = status.ok().and_then(|s| s.code()).unwrap_or(1);
+    if let Some(at) = subcommand(&args) {
+        if args[at] == "worktree" && args[at + 1..].iter().any(|a| a == "add") {
+            let _ = fs::write(dir.join("added"), "");
+        }
+    }
     if !after.is_empty() {
         let wd = workdir(&args);
         for rule in after {
@@ -1391,101 +1458,30 @@ fn s4a_repair_project_with_separate_git_folder_refused_with_nothing_created() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Second repair of M0-P3 (design-worktree-create-2): once anything could be in the folder,
-// Shipment removes nothing, and says what it left. Every leftover is named in the error.
+// Second and third repair of M0-P3 (design-worktree-create-2 and -3): where anything could be in
+// the folder, Shipment removes nothing, and says what it left. Every leftover is named in the
+// error, or in the warning when the create goes on under the next number.
 // ---------------------------------------------------------------------------------------------
 
-// --- 1, 2 and the changed filter test: filling the folder fails ----------------------------------
+// --- Filling the folder fails ---------------------------------------------------------------------
 
+/// A required smudge filter that fails makes the plain `git worktree add` remove the folder and
+/// its record by itself; the branch Shipment made is then Shipment's to remove. Everything is
+/// gone and the error gives Git's own reason.
 #[test]
-fn s4a_repair2_failed_checkout_filter_keeps_folder_and_branch_and_names_them() {
+fn s4a_ac4_failed_checkout_filter_leaves_nothing_and_gives_gits_reason() {
     let scratch = Scratch::new();
     let project = project_with_filter(&scratch, "hello.txt", "exit 1");
-    let folder = scratch.worktrees().join("fix-cart-total");
 
     let error = create(&project, "Fix cart total")
         .expect_err("a failing checkout is refused")
         .to_string();
 
-    assert!(folder.is_dir(), "the folder was removed: {error}");
     assert!(
-        has_branch(&project, "shipment/fix-cart-total"),
-        "the branch was removed: {error}"
+        error.to_lowercase().contains("filter"),
+        "the error does not give Git's reason (its message is about the failed filter): {error}"
     );
-    assert!(
-        recorded_worktrees(&project).contains(&canonical(&folder)),
-        "the worktree record was removed: {error}"
-    );
-    assert_names_folder_and_branch(&error, &folder, "shipment/fix-cart-total");
-    assert!(
-        error.to_lowercase().contains("record"),
-        "the error does not name the worktree record that is left: {error}"
-    );
-}
-
-#[test]
-fn s4a_repair2_file_another_program_puts_in_the_folder_while_filling_survives() {
-    let scratch = Scratch::new();
-    // The filter of src/lib.txt writes a new file into the folder, then fails.
-    let project = project_with_filter(
-        &scratch,
-        "src/lib.txt",
-        "cat >/dev/null; echo other > stranger.txt; exit 1",
-    );
-    let folder = scratch.worktrees().join("fix-cart-total");
-
-    let error = create(&project, "Fix cart total")
-        .expect_err("a failing checkout is refused")
-        .to_string();
-
-    assert_eq!(
-        read_trimmed(&folder.join("stranger.txt")),
-        "other",
-        "the file another program put in the folder is gone (folder exists: {}): {error}",
-        folder.exists()
-    );
-    assert!(
-        has_branch(&project, "shipment/fix-cart-total"),
-        "the branch was removed: {error}"
-    );
-    assert!(
-        recorded_worktrees(&project).contains(&canonical(&folder)),
-        "the worktree record was removed: {error}"
-    );
-    assert_names_folder_and_branch(&error, &folder, "shipment/fix-cart-total");
-    assert!(
-        error.to_lowercase().contains("record"),
-        "the error does not name the worktree record that is left: {error}"
-    );
-}
-
-#[test]
-fn s4a_repair2_edit_to_a_file_already_written_while_filling_survives() {
-    let scratch = Scratch::new();
-    // hello.txt is written before src/lib.txt; the filter of src/lib.txt then edits hello.txt
-    // and fails.
-    let project = project_with_filter(
-        &scratch,
-        "src/lib.txt",
-        "cat >/dev/null; echo edited by someone else > hello.txt; exit 1",
-    );
-    let folder = scratch.worktrees().join("fix-cart-total");
-
-    let error = create(&project, "Fix cart total")
-        .expect_err("a failing checkout is refused")
-        .to_string();
-
-    assert_eq!(
-        read_trimmed(&folder.join("hello.txt")),
-        "edited by someone else",
-        "the edit someone else made to a written file is gone (folder exists: {}): {error}",
-        folder.exists()
-    );
-    assert!(
-        has_branch(&project, "shipment/fix-cart-total"),
-        "the branch was removed: {error}"
-    );
-    assert_names_folder_and_branch(&error, &folder, "shipment/fix-cart-total");
+    assert_nothing_left(&scratch, &project);
 }
 
 // --- 3: somebody else registers a worktree at our folder -----------------------------------------
@@ -1494,7 +1490,7 @@ fn has_branch_anywhere(project: &Path, branch: &str) -> bool {
     !git(project, &["branch", "--list", branch]).is_empty()
 }
 
-fn foreign_scenario() {
+fn foreign_scenario(instead_of_ours: bool) {
     let scratch = Scratch::new();
     let project = make_repo(&scratch);
     let stand_in = StandIn::open();
@@ -1543,6 +1539,13 @@ fn foreign_scenario() {
         "the error does not name the folder {}: {error}",
         folder.display()
     );
+    if instead_of_ours {
+        // Git said it worked but the record is not ours: Shipment removes nothing and names it.
+        assert!(
+            has_branch(&project, "shipment/fix-cart-total"),
+            "the branch was removed although the record at our folder is not ours: {error}"
+        );
+    }
     if has_branch(&project, "shipment/fix-cart-total") {
         assert!(
             error.contains("shipment/fix-cart-total"),
@@ -1554,7 +1557,7 @@ fn foreign_scenario() {
 #[test]
 fn s4a_repair2_worktree_somebody_registers_at_our_folder_first_is_left_alone() {
     if is_child() {
-        return foreign_scenario();
+        return foreign_scenario(false);
     }
     // Their `git worktree add` runs just before ours, so our own call finds the folder in use.
     run_child(
@@ -1568,7 +1571,7 @@ fn s4a_repair2_worktree_somebody_registers_at_our_folder_first_is_left_alone() {
 #[test]
 fn s4a_repair2_worktree_registered_at_our_folder_instead_of_ours_is_left_alone() {
     if is_child() {
-        return foreign_scenario();
+        return foreign_scenario(true);
     }
     // Their `git worktree add` runs instead of ours and the create is told that it worked: the
     // record at our path is on their branch, so the folder is not ours.
@@ -1584,7 +1587,9 @@ fn s4a_repair2_worktree_registered_at_our_folder_instead_of_ours_is_left_alone()
 
 // --- 4: a file with the name of one in the commit is already in the folder -----------------------
 
-fn planted_scenario(strict_branch: bool) {
+/// Another program puts hello.txt into our new empty folder before `git worktree add` runs. A
+/// plain add refuses a folder that is not empty and leaves the file as it was.
+fn planted_scenario() {
     let scratch = Scratch::new();
     let project = make_repo(&scratch);
     let stand_in = StandIn::open();
@@ -1598,28 +1603,24 @@ fn planted_scenario(strict_branch: bool) {
     assert_eq!(
         stand_in.fired("plant"),
         1,
-        "the file was never planted, so nothing was tested (the registration must be \
-         `git worktree add --no-checkout`, separate from filling). Git calls made:\n{}",
+        "the file was never planted, so nothing was tested (the create must run `git worktree \
+         add <folder> <branch>`). Git calls made:\n{}",
         stand_in.calls()
     );
     let error = result
-        .expect_err("a folder that already holds a file of the commit cannot be filled")
+        .expect_err("a folder that already holds a file of the commit cannot be used")
         .to_string();
     assert_eq!(
         read_trimmed(&folder.join("hello.txt")),
         "mine",
-        "the file that was in the folder before filling was overwritten or deleted: {error}"
+        "the file that was in the folder before the add was overwritten or deleted: {error}"
     );
     assert!(
         mentions_path(&error, &folder),
         "the error does not name the folder {}: {error}",
         folder.display()
     );
-    if strict_branch || has_branch(&project, "shipment/fix-cart-total") {
-        assert!(
-            has_branch(&project, "shipment/fix-cart-total"),
-            "the branch was removed: {error}"
-        );
+    if has_branch(&project, "shipment/fix-cart-total") {
         assert!(
             error.contains("shipment/fix-cart-total"),
             "the branch is left in place but the error does not name it: {error}"
@@ -1630,25 +1631,12 @@ fn planted_scenario(strict_branch: bool) {
 #[test]
 fn s4a_repair2_same_named_file_planted_before_registering_is_not_deleted() {
     if is_child() {
-        return planted_scenario(false);
+        return planted_scenario();
     }
     run_child(
         ChildSpec::new("s4a_repair2_same_named_file_planted_before_registering_is_not_deleted")
             .stand_in(vec![
                 "plant|worktree|add|before|write|$FOLDER/hello.txt|mine|1".to_string(),
-            ]),
-    );
-}
-
-#[test]
-fn s4a_repair2_same_named_file_planted_before_filling_is_not_overwritten() {
-    if is_child() {
-        return planted_scenario(true);
-    }
-    run_child(
-        ChildSpec::new("s4a_repair2_same_named_file_planted_before_filling_is_not_overwritten")
-            .stand_in(vec![
-                "plant|worktree|--no-checkout|after|write|$FOLDER/hello.txt|mine|1".to_string(),
             ]),
     );
 }
@@ -1778,10 +1766,10 @@ fn hook_that_never_ends_scenario() {
     let scratch = Scratch::new();
     let project = make_repo(&scratch);
     let log = scratch.base.join("hook.log");
-    install_post_checkout(&project, &log, "sleep 12\nexit 1");
+    install_post_checkout(&project, &log, "sleep 15\nexit 1");
     let started = Instant::now();
     let result = within(
-        Duration::from_secs(20),
+        Duration::from_secs(30),
         "a create whose project hook never ends",
         {
             let project = project.clone();
@@ -1791,8 +1779,8 @@ fn hook_that_never_ends_scenario() {
     let waited = started.elapsed();
 
     assert!(
-        waited < Duration::from_secs(9),
-        "the create waited {waited:?} for a hook that takes 12 s, with the limit at 2 s \
+        waited < Duration::from_secs(12),
+        "the create waited {waited:?} for a hook that takes 15 s, with the limit at 4 s \
          (assumption A1: {GIT_LIMIT_VAR})"
     );
     let made = result.expect("a project hook that never ends must not fail the create");
@@ -1821,7 +1809,7 @@ fn s4a_repair2_post_checkout_hook_that_never_ends_gives_a_warning_in_bounded_tim
         ChildSpec::new(
             "s4a_repair2_post_checkout_hook_that_never_ends_gives_a_warning_in_bounded_time",
         )
-        .env(GIT_LIMIT_VAR, "2000"),
+        .env(GIT_LIMIT_VAR, "4000"),
     );
 }
 
@@ -1969,11 +1957,11 @@ fn s4a_repair2_users_branch_called_shipment_gets_a_working_name_or_a_clear_reaso
                 "the refusal does not say that the existing branch called shipment is the \
                  reason: {error}"
             );
-            assert_eq!(
-                listed_branches(&project),
-                Vec::<String>::new(),
-                "a branch was left behind"
-            );
+            let left: Vec<String> = listed_branches(&project)
+                .into_iter()
+                .filter(|branch| branch != "shipment")
+                .collect();
+            assert_eq!(left, Vec::<String>::new(), "a branch was left behind");
             assert_eq!(recorded_worktrees(&project), vec![canonical(&project)]);
             assert!(!scratch.worktrees().exists());
         }
@@ -1987,13 +1975,14 @@ fn s4a_repair2_users_branch_called_shipment_gets_a_working_name_or_a_clear_reaso
 
 // --- 9 and 10: a git that never answers ----------------------------------------------------------
 
-/// A create bounded by A1 (2 s), then the next create in the same project must work.
+/// A create bounded by A1 (4 s: ordinary Git steps share that limit, so a slow machine still has
+/// room), then the next create in the same project must work.
 fn never_answers_scenario(registering: bool) {
     let scratch = Scratch::new();
     let project = if registering {
         make_repo(&scratch)
     } else {
-        project_with_filter(&scratch, "hello.txt", "sleep 12; cat")
+        project_with_filter(&scratch, "hello.txt", "sleep 15; cat")
     };
     let stand_in = registering.then(StandIn::open);
     if let Some(stand_in) = &stand_in {
@@ -2004,7 +1993,7 @@ fn never_answers_scenario(registering: bool) {
 
     let started = Instant::now();
     let result = within(
-        Duration::from_secs(20),
+        Duration::from_secs(30),
         "a create whose git never answers",
         {
             let project = project.clone();
@@ -2022,8 +2011,8 @@ fn never_answers_scenario(registering: bool) {
         );
     }
     assert!(
-        waited < Duration::from_secs(9),
-        "the create took {waited:?} with the limit at 2 s (assumption A1: {GIT_LIMIT_VAR})"
+        waited < Duration::from_secs(12),
+        "the create took {waited:?} with the limit at 4 s (assumption A1: {GIT_LIMIT_VAR})"
     );
     let error = result
         .expect_err("a git that never answers must end the create with an error")
@@ -2069,7 +2058,7 @@ fn s4a_repair2_git_that_never_answers_while_registering_ends_in_bounded_time_and
             "s4a_repair2_git_that_never_answers_while_registering_ends_in_bounded_time_and_deletes_nothing",
         )
         .stand_in(vec!["reg|worktree|add|instead|hang|||1".to_string()])
-        .env(GIT_LIMIT_VAR, "2000"),
+        .env(GIT_LIMIT_VAR, "4000"),
     );
 }
 
@@ -2078,12 +2067,13 @@ fn s4a_repair2_git_that_never_answers_while_filling_ends_in_bounded_time_and_del
     if is_child() {
         return never_answers_scenario(false);
     }
-    // The smudge filter of hello.txt sleeps for 12 seconds, so filling outlasts the 2 s limit.
+    // The smudge filter of hello.txt sleeps for 15 seconds, so the add outlasts the 4 s limit. Git
+    // leaves the record (and no index file) behind when it is stopped.
     run_child(
         ChildSpec::new(
             "s4a_repair2_git_that_never_answers_while_filling_ends_in_bounded_time_and_deletes_nothing",
         )
-        .env(GIT_LIMIT_VAR, "2000"),
+        .env(GIT_LIMIT_VAR, "4000"),
     );
 }
 
@@ -2378,4 +2368,636 @@ fn s4a_repair2_parent_folder_without_write_permission_is_refused_naming_the_path
         "the error does not say that writing is not allowed: {error}"
     );
     assert_nothing_left(&scratch, &project);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Third repair of M0-P3 (design-worktree-create-3): one plain `git worktree add`, outcome read
+// from Git's record.
+// ---------------------------------------------------------------------------------------------
+
+/// True when `text` names `branch` itself, not only a longer name that starts with it.
+fn names_branch(text: &str, branch: &str) -> bool {
+    text.match_indices(branch).any(|(at, _)| {
+        !text[at + branch.len()..]
+            .chars()
+            .next()
+            .is_some_and(|next| next.is_alphanumeric() || matches!(next, '-' | '_' | '/' | '.'))
+    })
+}
+
+// --- Parity with a plain `git worktree add` -------------------------------------------------------
+//
+// The same project is built twice, in two scratch areas. A plain `git worktree add <folder>
+// <branch>` runs in one copy (after the same branch and empty folder Shipment makes) and the
+// create runs in the other. The new folder's files, `git status` and everything the project's
+// post-checkout hook saw must be the same.
+
+const PARITY_HOOK: &str = r##"#!/bin/sh
+{
+echo "ARGS: $*"
+echo "PWD: $(pwd)"
+echo "TOP: $(git rev-parse --show-toplevel)"
+env | grep -E '^(GIT_|LC_|LANG)' | sort
+echo "TXT: $(git ls-files '*.txt' | tr '\n' ' ')"
+echo "END"
+} >> 'LOG'
+"##;
+
+fn write_parity_hook(hook: &Path, log: &Path) {
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(hook, PARITY_HOOK.replace("LOG", &plain(log))).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn parity_project(kind: &str, scratch: &Scratch, log: &Path) -> PathBuf {
+    match kind {
+        "submodules" => {
+            let library = scratch.base.join("lib");
+            fs::create_dir_all(&library).unwrap();
+            git(&library, &["init", "-q", "-b", "main"]);
+            fs::write(library.join("lib.txt"), "lib\n").unwrap();
+            git(&library, &["add", "."]);
+            git(&library, &["commit", "-q", "-m", "lib"]);
+            let project = make_repo(scratch);
+            git(&project, &["config", "protocol.file.allow", "always"]);
+            git(
+                &project,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "-q",
+                    &plain(&library),
+                    "sub",
+                ],
+            );
+            git(&project, &["commit", "-q", "-m", "add the submodule"]);
+            git(&project, &["config", "submodule.recurse", "true"]);
+            write_parity_hook(
+                &project.join(".git").join("hooks").join("post-checkout"),
+                log,
+            );
+            project
+        }
+        "ignored-hooks-folder" => {
+            let project = make_repo(scratch);
+            // A husky-style hooks folder: relative `core.hooksPath`, and the folder (hook
+            // included) is ignored, so the new worktree does not have it.
+            fs::create_dir_all(project.join(".husky").join("_")).unwrap();
+            fs::write(project.join(".husky").join("_").join(".gitignore"), "*\n").unwrap();
+            write_parity_hook(&project.join(".husky").join("_").join("post-checkout"), log);
+            git(&project, &["config", "core.hooksPath", ".husky/_"]);
+            assert_eq!(
+                git(&project, &["status", "--porcelain"]),
+                "",
+                "the hooks folder is not ignored, so the scenario is not the one intended"
+            );
+            project
+        }
+        "sparse" => {
+            let project = make_repo(scratch);
+            fs::create_dir_all(project.join("other")).unwrap();
+            fs::write(project.join("other").join("o.txt"), "other\n").unwrap();
+            git(&project, &["add", "."]);
+            git(&project, &["commit", "-q", "-m", "other"]);
+            git(&project, &["sparse-checkout", "set", "src"]);
+            write_parity_hook(
+                &project.join(".git").join("hooks").join("post-checkout"),
+                log,
+            );
+            project
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Every file and folder of a worktree (not Git's own `.git` entries) with the file contents,
+/// the scratch area `base` shown as `<base>`.
+fn tree_snapshot(root: &Path, base: &Path) -> Vec<String> {
+    fn walk(root: &Path, base: &str, dir: &Path, out: &mut Vec<String>) {
+        let mut entries: Vec<_> = fs::read_dir(dir).unwrap().flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let relative = plain(path.strip_prefix(root).unwrap());
+            if entry.file_name() == ".git" {
+                out.push(format!("{relative} (present)"));
+            } else if path.is_dir() {
+                out.push(format!("{relative}/"));
+                walk(root, base, &path, out);
+            } else {
+                let content = fs::read_to_string(&path).unwrap_or_default();
+                out.push(format!(
+                    "{relative}={}",
+                    content.trim().replace(base, "<base>")
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, &plain(base), root, &mut out);
+    out
+}
+
+/// A hook log with the scratch area and the commit replaced, so two runs can be compared.
+fn comparable_log(log: &Path, scratch: &Scratch, commit: &str) -> Vec<String> {
+    let base = norm_text(&plain(&scratch.base));
+    let msys = if base.as_bytes().get(1..3) == Some(b":/") {
+        format!("/{}{}", &base[0..1], &base[2..])
+    } else {
+        base.clone()
+    };
+    // A shell may show the scratch folder as /tmp/<name>; only the name is left to replace.
+    let name = norm_text(&scratch.base.file_name().unwrap().to_string_lossy());
+    norm_text(&fs::read_to_string(log).unwrap_or_default())
+        .replace(&base, "<base>")
+        .replace(&msys, "<base>")
+        .replace(&name, "<scratch>")
+        .replace(&commit.to_lowercase(), "<commit>")
+        .lines()
+        .map(|line| line.trim().to_string())
+        .collect()
+}
+
+fn parity_scenario(kind: &str) {
+    let ours = Scratch::new();
+    let our_log = ours.base.join("hook.log");
+    let project = parity_project(kind, &ours, &our_log);
+    let our_commit = git(&project, &["rev-parse", "HEAD"]);
+
+    let theirs = Scratch::new();
+    let their_log = theirs.base.join("hook.log");
+    let copy = parity_project(kind, &theirs, &their_log);
+    let their_commit = git(&copy, &["rev-parse", "HEAD"]);
+    let branch = "shipment/fix-cart-total";
+    git(&copy, &["branch", branch, &their_commit]);
+    let plain_folder = theirs.worktrees().join("fix-cart-total");
+    fs::create_dir_all(&plain_folder).unwrap();
+    let plain_add = Command::new("git")
+        .arg("-C")
+        .arg(&copy)
+        .args(["worktree", "add"])
+        .arg(plain(&plain_folder))
+        .arg(branch)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .unwrap();
+    assert!(
+        plain_add.status.success(),
+        "the plain git worktree add failed, so there is nothing to compare with: {}",
+        String::from_utf8_lossy(&plain_add.stderr)
+    );
+
+    let made = create(&project, "Fix cart total")
+        .expect("a project a plain `git worktree add` can handle must get its worktree");
+
+    assert_eq!(
+        made.warning, None,
+        "a plain add ran the hook without a problem, so there is nothing to warn about"
+    );
+    let folder = PathBuf::from(&made.path);
+    assert_eq!(
+        tree_snapshot(&folder, &ours.base),
+        tree_snapshot(&plain_folder, &theirs.base),
+        "the files in the new worktree differ from what a plain `git worktree add` gives"
+    );
+    assert_eq!(
+        git(&folder, &["status", "--porcelain"]),
+        git(&plain_folder, &["status", "--porcelain"]),
+        "`git status` in the new worktree differs from the one after a plain add"
+    );
+    assert_eq!(
+        git(&folder, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        branch,
+        "the new worktree is not on its branch"
+    );
+    let theirs_seen = comparable_log(&their_log, &theirs, &their_commit);
+    assert!(
+        theirs_seen.iter().any(|line| line == "end"),
+        "the hook did not run in the plain add, so the scenario is not the one intended: \
+         {theirs_seen:?}"
+    );
+    let ours_seen = comparable_log(&our_log, &ours, &our_commit);
+    assert_eq!(
+        ours_seen, theirs_seen,
+        "the hook saw something else than in a plain `git worktree add` (arguments, folder, \
+         GIT_* variables or `git ls-files '*.txt'`)"
+    );
+}
+
+#[test]
+fn s4a_repair3_project_with_submodules_and_recurse_on_is_filled_like_a_plain_add() {
+    parity_scenario("submodules");
+}
+
+#[test]
+fn s4a_repair3_ignored_relative_hooks_folder_runs_its_hook_like_a_plain_add() {
+    parity_scenario("ignored-hooks-folder");
+}
+
+#[test]
+fn s4a_repair3_sparse_checkout_project_is_filled_like_a_plain_add() {
+    parity_scenario("sparse");
+}
+
+// --- Somebody else makes our folder after our branch is claimed --------------------------------------
+
+const BRANCH_LOCK: &str = "$PROJECT/.git/refs/heads/shipment/fix-cart-total.lock";
+
+/// The stand-in makes `<project>-worktrees/fix-cart-total` (and, when asked, a file in it, and a
+/// lock that stops the branch from being deleted) right after the branch is claimed.
+fn stranger_folder_scenario(with_file: bool, branch_cannot_be_deleted: bool) {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    let stand_in = StandIn::open();
+    stand_in.tell(&scratch, &project);
+    let theirs = scratch.worktrees().join("fix-cart-total");
+
+    stand_in.arm();
+    let result = create(&project, "Fix cart total");
+    stand_in.disarm();
+
+    assert_eq!(
+        stand_in.fired("stranger"),
+        1,
+        "the folder was never made after the claim, so nothing was tested. Git calls made:\n{}",
+        stand_in.calls()
+    );
+    let made = result.expect(
+        "a folder somebody else made is not ours: the next number is free and must be used",
+    );
+    assert!(
+        theirs.is_dir(),
+        "their folder was removed (it was {})",
+        if with_file { "not empty" } else { "empty" }
+    );
+    if with_file {
+        assert_eq!(
+            read_trimmed(&theirs.join("theirs.txt")),
+            "theirs",
+            "their file was changed or deleted"
+        );
+    } else {
+        assert_eq!(
+            sorted_names(&theirs),
+            Vec::<String>::new(),
+            "their empty folder was filled or changed"
+        );
+    }
+    assert!(
+        !recorded_worktrees(&project).contains(&canonical(&theirs)),
+        "their folder was given a worktree record"
+    );
+    assert_eq!(made.branch, "shipment/fix-cart-total-2");
+    assert_eq!(
+        Path::new(&made.path).file_name().unwrap(),
+        "fix-cart-total-2",
+        "the create did not go on under the next number"
+    );
+    assert_working_worktree(&project, &made, "under the next number");
+    let warning = made.warning.clone().unwrap_or_default();
+    if branch_cannot_be_deleted {
+        assert_eq!(
+            stand_in.fired("lock"),
+            1,
+            "the branch was never locked, so nothing was tested"
+        );
+        assert!(
+            has_branch(&project, "shipment/fix-cart-total"),
+            "the branch could not have been deleted, yet it is gone"
+        );
+    }
+    if has_branch(&project, "shipment/fix-cart-total") {
+        assert!(
+            names_branch(&warning, "shipment/fix-cart-total"),
+            "the branch of the abandoned try is left in place but the warning does not name it: \
+             {:?}",
+            made.warning
+        );
+    }
+}
+
+#[test]
+fn s4a_repair3_empty_folder_somebody_made_after_the_claim_stays_and_the_next_number_is_used() {
+    if is_child() {
+        return stranger_folder_scenario(false, false);
+    }
+    run_child(
+        ChildSpec::new(
+            "s4a_repair3_empty_folder_somebody_made_after_the_claim_stays_and_the_next_number_is_used",
+        )
+        .stand_in(vec![
+            "stranger|branch|shipment/fix-cart-total|after|mkdir|$WORKTREES/fix-cart-total||1"
+                .to_string(),
+        ]),
+    );
+}
+
+#[test]
+fn s4a_repair3_folder_with_a_file_somebody_made_after_the_claim_stays_and_the_next_number_is_used()
+{
+    if is_child() {
+        return stranger_folder_scenario(true, false);
+    }
+    run_child(
+        ChildSpec::new(
+            "s4a_repair3_folder_with_a_file_somebody_made_after_the_claim_stays_and_the_next_number_is_used",
+        )
+        .stand_in(vec![
+            "stranger|branch|shipment/fix-cart-total|after|mkdir|$WORKTREES/fix-cart-total||1"
+                .to_string(),
+            "file|branch|shipment/fix-cart-total|after|write|$WORKTREES/fix-cart-total/theirs.txt|theirs|1"
+                .to_string(),
+        ]),
+    );
+}
+
+#[test]
+fn s4a_repair3_branch_that_cannot_be_deleted_during_undo_is_named_in_the_warning() {
+    if is_child() {
+        return stranger_folder_scenario(false, true);
+    }
+    // A `.lock` file beside the branch's reference makes every attempt to delete it fail, however
+    // Shipment deletes it.
+    run_child(
+        ChildSpec::new(
+            "s4a_repair3_branch_that_cannot_be_deleted_during_undo_is_named_in_the_warning",
+        )
+        .stand_in(vec![
+            "stranger|branch|shipment/fix-cart-total|after|mkdir|$WORKTREES/fix-cart-total||1"
+                .to_string(),
+            format!("lock|branch|shipment/fix-cart-total|after|write|{BRANCH_LOCK}|locked|1"),
+        ]),
+    );
+}
+
+// --- Our branch is checked out somewhere else before our add -------------------------------------
+
+fn checked_out_elsewhere_scenario() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    let stand_in = StandIn::open();
+    stand_in.tell(&scratch, &project);
+    let folder = scratch.worktrees().join("fix-cart-total");
+    let theirs = scratch.base.join("proj-elsewhere");
+    let branch = "shipment/fix-cart-total";
+
+    stand_in.arm();
+    let result = create(&project, "Fix cart total");
+    stand_in.disarm();
+
+    assert_eq!(
+        stand_in.fired("else"),
+        1,
+        "the branch was never checked out elsewhere, so nothing was tested. Git calls made:\n{}",
+        stand_in.calls()
+    );
+    let error = result
+        .expect_err("a branch that is checked out in another worktree cannot be used")
+        .to_string();
+    assert!(
+        recorded_worktrees(&project).contains(&canonical(&theirs)),
+        "their worktree record was removed: {error}"
+    );
+    assert!(
+        theirs.join("hello.txt").is_file(),
+        "their worktree lost its files: {error}"
+    );
+    assert!(
+        has_branch(&project, branch),
+        "their branch was deleted while their worktree uses it: {error}"
+    );
+    assert_eq!(
+        git(&theirs, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        branch,
+        "their worktree was switched to another branch"
+    );
+    assert!(
+        names_branch(&error, branch),
+        "the error does not name the branch {branch}: {error}"
+    );
+    assert!(
+        !folder.exists(),
+        "our own empty folder was not removed: {error}"
+    );
+}
+
+#[test]
+fn s4a_repair3_branch_checked_out_elsewhere_keeps_their_worktree_and_branch_and_names_the_branch() {
+    if is_child() {
+        return checked_out_elsewhere_scenario();
+    }
+    run_child(
+        ChildSpec::new(
+            "s4a_repair3_branch_checked_out_elsewhere_keeps_their_worktree_and_branch_and_names_the_branch",
+        )
+        .stand_in(vec![
+            "else|worktree|add|before|elsewhere|$PROJECT-elsewhere|$BRANCH|1".to_string(),
+        ]),
+    );
+}
+
+// --- Git cannot be started after the claim -------------------------------------------------------
+//
+// The stand-in git renames itself once the branch is claimed, so the path the create found at the
+// start does not lead to a program any more. (A unit test next to the code can do the same with a
+// path that never existed; this one needs no hook in the product.)
+
+fn git_vanishes_scenario() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    let stand_in = StandIn::open();
+    stand_in.tell(&scratch, &project);
+    let folder = scratch.worktrees().join("fix-cart-total");
+    let branch = "shipment/fix-cart-total";
+
+    stand_in.arm();
+    let result = within(
+        Duration::from_secs(30),
+        "a create whose git cannot be started",
+        {
+            let project = project.clone();
+            move || create(&project, "Fix cart total")
+        },
+    );
+    stand_in.disarm();
+
+    assert_eq!(
+        stand_in.fired("gone"),
+        1,
+        "git was never made unstartable, so nothing was tested. Git calls made:\n{}",
+        stand_in.calls()
+    );
+    let error = result
+        .expect_err("a git that cannot be started ends the create with an error")
+        .to_string();
+    assert!(
+        has_branch(&project, branch),
+        "the branch is gone although git could not be started to remove it: {error}"
+    );
+    assert!(
+        names_branch(&error, branch),
+        "the error does not name the branch {branch} that is left: {error}"
+    );
+    if folder.exists() {
+        assert!(
+            mentions_path(&error, &folder),
+            "the folder {} is left but the error does not name it: {error}",
+            folder.display()
+        );
+    }
+    assert_eq!(
+        recorded_worktrees(&project),
+        vec![canonical(&project)],
+        "a worktree record appeared although git was never run"
+    );
+}
+
+#[test]
+fn s4a_repair3_git_that_cannot_be_started_after_the_claim_names_the_folder_and_the_branch() {
+    if is_child() {
+        return git_vanishes_scenario();
+    }
+    run_child(
+        ChildSpec::new(
+            "s4a_repair3_git_that_cannot_be_started_after_the_claim_names_the_folder_and_the_branch",
+        )
+        .stand_in(vec![
+            "gone|branch|shipment/fix-cart-total|after|vanish|||1".to_string(),
+        ])
+        .env(GIT_LIMIT_VAR, "4000"),
+    );
+}
+
+// --- The record lookup after the add fails or hangs ----------------------------------------------
+
+fn record_lookup_scenario(hang: bool) {
+    let group = if hang { "late-hang" } else { "late-fail" };
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    let stand_in = StandIn::open();
+    stand_in.tell(&scratch, &project);
+    let folder = scratch.worktrees().join("fix-cart-total");
+
+    stand_in.arm();
+    let started = Instant::now();
+    let result = within(
+        Duration::from_secs(40),
+        "a create whose lookup after the add fails",
+        {
+            let project = project.clone();
+            move || create(&project, "Fix cart total")
+        },
+    );
+    let waited = started.elapsed();
+    stand_in.disarm();
+
+    assert!(
+        stand_in.fired(group) >= 1,
+        "no git call was made after the add, so nothing was tested. Git calls made:\n{}",
+        stand_in.calls()
+    );
+    if hang {
+        assert!(stand_in.hanging(group), "no git call hung after the add");
+        assert!(
+            waited < Duration::from_secs(20),
+            "the create waited {waited:?} for a lookup that never answers"
+        );
+    }
+    let error = result
+        .expect_err("a lookup that fails after the add cannot confirm the worktree")
+        .to_string();
+    let lower = error.to_lowercase();
+    assert!(
+        lower.contains("did not answer"),
+        "the error does not say that Git did not answer: {error}"
+    );
+    assert!(
+        !lower.contains("no record"),
+        "the error says there is no record, but Git was never asked successfully: {error}"
+    );
+    assert!(
+        lower.contains("record"),
+        "the error does not name the worktree record that may exist: {error}"
+    );
+    assert_names_folder_and_branch(&error, &folder, "shipment/fix-cart-total");
+    // Nothing is removed: the add had finished, so the folder is filled and recorded.
+    assert!(
+        folder.join("hello.txt").is_file() && folder.join("src").join("lib.txt").is_file(),
+        "the worktree's files were removed: {error}"
+    );
+    assert!(
+        has_branch(&project, "shipment/fix-cart-total"),
+        "the branch was removed: {error}"
+    );
+    assert!(
+        recorded_worktrees(&project).contains(&canonical(&folder)),
+        "the worktree record was removed: {error}"
+    );
+}
+
+#[test]
+fn s4a_repair3_record_lookup_that_fails_after_the_add_says_git_did_not_answer_and_removes_nothing()
+{
+    if is_child() {
+        return record_lookup_scenario(false);
+    }
+    run_child(
+        ChildSpec::new(
+            "s4a_repair3_record_lookup_that_fails_after_the_add_says_git_did_not_answer_and_removes_nothing",
+        )
+        .stand_in(vec!["late-fail|*||instead|fail|||1000".to_string()])
+        .env(GIT_LIMIT_VAR, "4000"),
+    );
+}
+
+#[test]
+fn s4a_repair3_record_lookup_that_hangs_after_the_add_says_git_did_not_answer_and_removes_nothing()
+{
+    if is_child() {
+        return record_lookup_scenario(true);
+    }
+    run_child(
+        ChildSpec::new(
+            "s4a_repair3_record_lookup_that_hangs_after_the_add_says_git_did_not_answer_and_removes_nothing",
+        )
+        .stand_in(vec!["late-hang|*||instead|hang|||1".to_string()])
+        .env(GIT_LIMIT_VAR, "4000"),
+    );
+}
+
+// --- A user branch below our name ----------------------------------------------------------------
+
+#[test]
+fn s4a_repair3_users_branch_below_our_name_makes_the_name_taken_and_the_next_number_is_used() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    git(&project, &["branch", "shipment/fix/sub"]);
+    let commit = git(&project, &["rev-parse", "refs/heads/shipment/fix/sub"]);
+
+    let made = create(&project, "fix").expect(
+        "Git cannot make shipment/fix next to shipment/fix/sub, so the next number is used",
+    );
+
+    assert_eq!(made.branch, "shipment/fix-2");
+    assert_eq!(
+        Path::new(&made.path).file_name().unwrap(),
+        "fix-2",
+        "the folder does not carry the next number"
+    );
+    assert_working_worktree(
+        &project,
+        &made,
+        "next to the user's branch shipment/fix/sub",
+    );
+    assert_users_branch_untouched(&project, "shipment/fix/sub", &commit);
 }
