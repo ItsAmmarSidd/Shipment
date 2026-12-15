@@ -2,6 +2,7 @@
 
 export type WorktreeCreateResult = { path: string, branch: string, 
 /**
- * Set when the worktree is ready but the project's own `post-checkout` hook failed.
+ * A sentence to show as it is: the project's own `post-checkout` hook failed or was
+ * stopped, or an earlier try of this request left something behind.
  */
 warning?: string, };
