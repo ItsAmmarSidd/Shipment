@@ -1,7 +1,9 @@
 //! M0-P3: the core starts a task in its own new Git worktree beside the project, without touching
 //! the main folder, and refuses plainly when the folder is not a Git project.
 //!
-//! Third round (design-worktree-create-3). Creating is one plain `git worktree add <folder>
+//! Fourth round (design-worktree-create-4 and design-worktree-folder): the worktree goes to
+//! `<parent>/shipment-worktrees/<project>/<task>`, and what the user reads is true (see the last
+//! section of this file). Third round (design-worktree-create-3). Creating is one plain `git worktree add <folder>
 //! <branch>` after Shipment has claimed the branch (a new branch at the current commit) and made
 //! its own new empty folder. Nothing else may differ from what a plain `git worktree add` does
 //! for hooks, filters, submodules and sparse checkout. The outcome is read from Git's record: the
@@ -24,7 +26,7 @@ use std::{
     process::Command,
     sync::{
         atomic::{AtomicU32, Ordering},
-        Once, OnceLock,
+        Condvar, Mutex, Once, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -59,8 +61,14 @@ impl Scratch {
         self.base.join("proj")
     }
 
+    /// The folder shared by every project beside each other.
+    fn outer(&self) -> PathBuf {
+        self.base.join("shipment-worktrees")
+    }
+
+    /// The folder of this project's worktrees.
     fn worktrees(&self) -> PathBuf {
-        self.base.join("proj-worktrees")
+        self.outer().join("proj")
     }
 }
 
@@ -120,13 +128,17 @@ fn git(dir: &Path, args: &[&str]) -> String {
 /// A repository on `main` with one commit: `hello.txt` and `src/lib.txt`.
 fn make_repo(scratch: &Scratch) -> PathBuf {
     let project = scratch.project();
+    make_repo_at(&project);
+    project
+}
+
+fn make_repo_at(project: &Path) {
     fs::create_dir_all(project.join("src")).unwrap();
-    git(&project, &["init", "-q", "-b", "main"]);
+    git(project, &["init", "-q", "-b", "main"]);
     fs::write(project.join("hello.txt"), "hello\n").unwrap();
     fs::write(project.join("src").join("lib.txt"), "lib\n").unwrap();
-    git(&project, &["add", "."]);
-    git(&project, &["commit", "-q", "-m", "first"]);
-    project
+    git(project, &["add", "."]);
+    git(project, &["commit", "-q", "-m", "first"]);
 }
 
 fn core() -> (std::sync::Arc<verre_core::Core>, PathBuf) {
@@ -158,6 +170,16 @@ fn create(
     });
     drop(core);
     let _ = fs::remove_dir_all(root);
+    if let (Err(error), Some(dir)) = (&result, std::env::var_os("STAND_IN_DIR")) {
+        use std::io::Write;
+        if let Ok(mut log) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(Path::new(&dir).join("errors.log"))
+        {
+            let _ = writeln!(log, "{error}");
+        }
+    }
     result
 }
 
@@ -251,8 +273,8 @@ fn s4a_ac4_not_a_git_repository_refused_nothing_created() {
         "reason must say the folder is not a Git project, got: {message}"
     );
     assert!(
-        !scratch.worktrees().exists(),
-        "no -worktrees folder may be created"
+        !scratch.outer().exists(),
+        "no shipment-worktrees folder may be created"
     );
     assert!(!plain.join(".git").exists());
 }
@@ -292,24 +314,30 @@ fn s4a_ac1_cwd_inside_subfolder_uses_project_root() {
         made.path
     );
     assert!(Path::new(&made.path).join("hello.txt").is_file());
-    assert!(!project.join("src").join("proj-worktrees").exists());
+    assert!(!project.join("src").join("shipment-worktrees").exists());
     assert_eq!(git(&project, &["status", "--porcelain"]), "");
 }
 
+/// A project with no commit yet is refused before anything is claimed. (The undo of a claim that
+/// went wrong is covered by the failed checkout filter below.)
 #[test]
-fn s4a_ac4_git_failure_leaves_nothing_behind() {
+fn s4a_ac4_project_without_a_commit_is_refused_before_anything_is_made() {
     let scratch = Scratch::new();
     let project = scratch.project();
     fs::create_dir_all(&project).unwrap();
     git(&project, &["init", "--quiet", "--initial-branch=main"]);
 
-    // No commit yet, so `git worktree add ... HEAD` fails after the names are chosen.
-    let error = create(&project, "Fix cart total").expect_err("an empty repository is refused");
+    let error = create(&project, "Fix cart total")
+        .expect_err("a project with no commit is refused")
+        .to_string();
 
-    assert!(!error.to_string().is_empty());
     assert!(
-        !scratch.worktrees().exists(),
-        "the worktrees folder must not be left behind"
+        error.to_lowercase().contains("commit"),
+        "the refusal does not say that the project needs a commit: {error}"
+    );
+    assert!(
+        !scratch.outer().exists(),
+        "the shipment-worktrees folder must not be made"
     );
     let branches = git(&project, &["branch", "--list", "shipment/*"]);
     assert!(branches.trim().is_empty(), "left a branch: {branches}");
@@ -373,12 +401,12 @@ fn sorted_names(dir: &Path) -> Vec<String> {
     names
 }
 
-/// The project has its main folder only: no extra folder, record, branch or worktrees folder.
+/// The project has its main folder only: no extra folder, record, branch or `shipment-worktrees`.
 fn assert_nothing_left(scratch: &Scratch, project: &Path) {
     assert!(
-        !scratch.worktrees().exists(),
-        "the worktrees folder was left behind: {:?}",
-        sorted_names(&scratch.worktrees())
+        !scratch.outer().exists(),
+        "the shipment-worktrees folder was left behind: {:?}",
+        sorted_names(&scratch.outer())
     );
     assert_eq!(
         listed_branches(project),
@@ -548,11 +576,17 @@ fn s4a_repair_claim_many_creates_at_once_never_damage_each_other() {
 // registers its own worktree, on branch arg1, at the folder of a `git worktree add` call, and puts
 // theirs.txt in it), elsewhere (another program checks the branch of a `git worktree add` call
 // out at folder arg1), vanish (the stand-in git renames itself, so git cannot be started from
-// its path any more).
+// its path any more), rmdir (the empty folder arg1 is removed), refuse (Git's text arg1, in which
+// `\n` is a line break, goes to stderr and the call exits 128), half-add (a `git worktree add`
+// call registers the worktree without filling it, so that there is a record and no index, writes
+// arg1 to stderr and exits 128), link-fail (our new empty folder of a `git worktree add` call is
+// replaced by a link to folder arg1, its path is noted in `linked`, and the call exits 128).
 // In arg1 and arg2, $FOLDER is the folder and $BRANCH the branch of a `git worktree add` call,
-// $PROJECT is the project and $WORKTREES its sibling folder for worktrees. A group whose name
-// starts with `late-` applies only after a `git worktree add` call has finished. The stand-in
-// writes only below the scratch folder the test names in `scope`.
+// $PROJECT is the project, $OUTER the folder `shipment-worktrees` beside it and $WORKTREES
+// `$OUTER/<project name>`. A group whose name starts with `late-` applies only after a `git
+// worktree add` call has finished. The stand-in writes only below the scratch folder the test
+// names in `scope`. Every call is logged in `calls.log` (arguments) and `lcall.log` (the value of
+// LC_ALL it got, then `|`, then the arguments).
 
 const STAND_IN_SOURCE: &str = r##"
 use std::{
@@ -641,12 +675,31 @@ fn expand(text: &str, args: &[String], wd: &Path, dir: &Path) -> String {
     };
     let branch = args.last().cloned().unwrap_or_default();
     let project = fs::read_to_string(dir.join("project")).unwrap_or_default();
-    let worktrees = format!("{}-worktrees", project.trim());
+    let project = project.trim().to_string();
+    let (parent, name) = project.rsplit_once('/').unwrap_or(("", project.as_str()));
+    let outer = format!("{parent}/shipment-worktrees");
+    let worktrees = format!("{outer}/{name}");
     text.replace("$FOLDER", &folder)
         .replace("$BRANCH", &branch)
         .replace("$WORKDIR", &wd.to_string_lossy())
         .replace("$WORKTREES", &worktrees)
-        .replace("$PROJECT", project.trim())
+        .replace("$OUTER", &outer)
+        .replace("$PROJECT", &project)
+}
+
+#[cfg(unix)]
+fn make_link(target: &str, link: &str) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+
+#[cfg(windows)]
+fn make_link(target: &str, link: &str) -> bool {
+    let plain = |text: &str| text.replace('/', "\\").replace("\\\\?\\", "");
+    Command::new("cmd")
+        .args(["/c", "mklink", "/J", plain(link).as_str(), plain(target).as_str()])
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
 }
 
 fn in_scope(path: &str, dir: &Path) -> bool {
@@ -676,6 +729,9 @@ fn act(rule: &Rule, args: &[String], wd: &Path, dir: &Path, real: &str) {
             if !in_scope(&a1, dir) {
                 eprintln!("stand-in: refusing to write outside the scratch area: {a1}");
                 exit(99);
+            }
+            if let Some(parent) = Path::new(&a1).parent() {
+                let _ = fs::create_dir_all(parent);
             }
             if fs::write(&a1, a2.as_bytes()).is_err() {
                 eprintln!("stand-in: could not write {a1}");
@@ -707,6 +763,58 @@ fn act(rule: &Rule, args: &[String], wd: &Path, dir: &Path, real: &str) {
                 eprintln!("stand-in: the branch could not be checked out elsewhere");
                 exit(97);
             }
+        }
+        "rmdir" => {
+            if !in_scope(&a1, dir) {
+                eprintln!("stand-in: refusing to remove a folder outside the scratch area: {a1}");
+                exit(99);
+            }
+            if fs::remove_dir(&a1).is_err() {
+                eprintln!("stand-in: could not remove {a1}");
+                exit(98);
+            }
+        }
+        "refuse" => {
+            eprintln!("{}", a1.replace("\\n", "\n"));
+            exit(128);
+        }
+        "half-add" => {
+            let folder = expand("$FOLDER", args, wd, dir);
+            let project = expand("$PROJECT", args, wd, dir);
+            let branch = expand("$BRANCH", args, wd, dir);
+            if !in_scope(&folder, dir) || !in_scope(&project, dir) {
+                eprintln!("stand-in: refusing to add a worktree outside the scratch area");
+                exit(99);
+            }
+            let made = Command::new(real)
+                .args(["-C", project.as_str(), "worktree", "add", "-q", "--no-checkout", folder.as_str(), branch.as_str()])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !made {
+                eprintln!("stand-in: the worktree could not be registered");
+                exit(97);
+            }
+            eprintln!("{a1}");
+            exit(128);
+        }
+        "link-fail" => {
+            let folder = expand("$FOLDER", args, wd, dir);
+            if !in_scope(&folder, dir) || !in_scope(&a1, dir) {
+                eprintln!("stand-in: refusing to replace a folder outside the scratch area");
+                exit(99);
+            }
+            if fs::remove_dir(&folder).is_err() {
+                eprintln!("stand-in: could not remove {folder}");
+                exit(96);
+            }
+            if !make_link(&a1, &folder) {
+                eprintln!("stand-in: could not make a link at {folder}");
+                exit(95);
+            }
+            let _ = fs::write(dir.join("linked"), folder.as_bytes());
+            eprintln!("fatal: stand-in git gave up while it was making the folder");
+            exit(128);
         }
         "vanish" => {
             if let Ok(me) = env::current_exe() {
@@ -746,6 +854,10 @@ fn main() {
     let real = env::var("STAND_IN_REAL_GIT").unwrap();
     if let Ok(mut log) = fs::OpenOptions::new().create(true).append(true).open(dir.join("calls.log")) {
         let _ = writeln!(log, "{}", args.join(" "));
+    }
+    if let Ok(mut log) = fs::OpenOptions::new().create(true).append(true).open(dir.join("lcall.log")) {
+        let lc = env::var("LC_ALL").unwrap_or_else(|_| "<unset>".to_string());
+        let _ = writeln!(log, "{lc}|{}", args.join(" "));
     }
     let rules = parse_rules(&dir);
     let mut after: Vec<&Rule> = Vec::new();
@@ -898,6 +1010,35 @@ fn install_exe(dir: &Path, bytes: &[u8]) -> PathBuf {
     target
 }
 
+/// At most this many child processes run at once. Every Git call of a scenario goes through a
+/// stand-in program first, and Shipment's own lookups give up after 5 seconds, so a machine that
+/// runs all scenarios at once (and a build beside them) must not make a lookup late.
+const MAX_CHILDREN: usize = 3;
+
+struct ChildSlot;
+
+impl ChildSlot {
+    fn take() -> Self {
+        let (running, free) = &CHILDREN;
+        let mut running = running.lock().unwrap();
+        while *running >= MAX_CHILDREN {
+            running = free.wait(running).unwrap();
+        }
+        *running += 1;
+        Self
+    }
+}
+
+impl Drop for ChildSlot {
+    fn drop(&mut self) {
+        let (running, free) = &CHILDREN;
+        *running.lock().unwrap() -= 1;
+        free.notify_one();
+    }
+}
+
+static CHILDREN: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
 /// How a test runs itself again in a child process.
 struct ChildSpec {
     name: &'static str,
@@ -929,7 +1070,6 @@ impl ChildSpec {
         self
     }
 
-    #[cfg(windows)]
     fn remove_env(mut self, name: &'static str) -> Self {
         self.remove_env.push(name);
         self
@@ -945,6 +1085,7 @@ impl ChildSpec {
 /// Runs the test named in `spec` again in a child process and returns once it has passed. The
 /// child runs the real scenario. It is stopped and the test fails if it takes more than 4 minutes.
 fn run_child(spec: ChildSpec) {
+    let _slot = ChildSlot::take();
     isolate_git();
     let dir = std::env::temp_dir().join(format!(
         "shipment-p3-child-{}-{}",
@@ -1056,8 +1197,36 @@ impl StandIn {
         self.dir.join(format!("hanging-{group}")).exists()
     }
 
+    /// The Git calls made, then the errors that creates ended with (for a message that explains a
+    /// scenario that did not happen).
     fn calls(&self) -> String {
+        format!(
+            "{}\nerrors of the creates so far:\n{}",
+            self.git_calls(),
+            fs::read_to_string(self.dir.join("errors.log")).unwrap_or_default()
+        )
+    }
+
+    fn git_calls(&self) -> String {
         fs::read_to_string(self.dir.join("calls.log")).unwrap_or_default()
+    }
+
+    /// Forgets the calls made so far (the set-up of the scenario), so `calls` and `lc_all_calls`
+    /// show only what the create made.
+    fn forget_calls(&self) {
+        let _ = fs::remove_file(self.dir.join("calls.log"));
+        let _ = fs::remove_file(self.dir.join("lcall.log"));
+    }
+
+    /// Every call made since the start or since `forget_calls`: the value of LC_ALL it got
+    /// (`<unset>` when it had none) and its arguments.
+    fn lc_all_calls(&self) -> Vec<(String, String)> {
+        fs::read_to_string(self.dir.join("lcall.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.split_once('|'))
+            .map(|(value, args)| (value.to_string(), args.to_string()))
+            .collect()
     }
 }
 
@@ -1285,8 +1454,8 @@ fn lookup_scenario() {
     assert_eq!(listed_branches(&project), vec![branch.to_string()]);
     assert_eq!(recorded_worktrees(&project), vec![canonical(&project)]);
     assert!(
-        !scratch.worktrees().exists(),
-        "the worktrees folder was left behind"
+        !scratch.outer().exists(),
+        "the shipment-worktrees folder was left behind"
     );
 }
 
@@ -1413,8 +1582,8 @@ fn s4a_repair_submodule_refused_with_nothing_created() {
         before,
         "something was created inside the parent project's Git folder"
     );
-    assert!(!scratch.worktrees().exists());
-    assert!(!project.join("sub-worktrees").exists());
+    assert!(!scratch.outer().exists());
+    assert!(!project.join("shipment-worktrees").exists());
     assert_eq!(listed_branches(&sub), Vec::<String>::new());
     assert_eq!(
         git(&sub, &["worktree", "list", "--porcelain"])
@@ -1706,6 +1875,7 @@ fn s4a_repair2_failing_post_checkout_hook_still_creates_the_worktree_with_a_warn
         "the result carries no warning naming the hook: {:?}",
         made.warning
     );
+    assert_hook_warning_is_honest(&warning);
     assert_working_worktree(&project, &made, "after a failing hook");
     assert_hook_ran_once_like_a_plain_add(&log, &commit);
 }
@@ -1766,10 +1936,10 @@ fn hook_that_never_ends_scenario() {
     let scratch = Scratch::new();
     let project = make_repo(&scratch);
     let log = scratch.base.join("hook.log");
-    install_post_checkout(&project, &log, "sleep 15\nexit 1");
+    install_post_checkout(&project, &log, "sleep 30\nexit 1");
     let started = Instant::now();
     let result = within(
-        Duration::from_secs(30),
+        Duration::from_secs(60),
         "a create whose project hook never ends",
         {
             let project = project.clone();
@@ -1779,9 +1949,9 @@ fn hook_that_never_ends_scenario() {
     let waited = started.elapsed();
 
     assert!(
-        waited < Duration::from_secs(12),
-        "the create waited {waited:?} for a hook that takes 15 s, with the limit at 4 s \
-         (assumption A1: {GIT_LIMIT_VAR})"
+        waited < Duration::from_secs(25),
+        "the create waited {waited:?} for a hook that takes 30 s, with the limit at \
+         {HANG_LIMIT_MS} ms (assumption A1: {GIT_LIMIT_VAR})"
     );
     let made = result.expect("a project hook that never ends must not fail the create");
     let warning = made.warning.clone().unwrap_or_default();
@@ -1790,6 +1960,7 @@ fn hook_that_never_ends_scenario() {
         "the result carries no warning naming the hook: {:?}",
         made.warning
     );
+    assert_hook_warning_is_honest(&warning);
     assert_eq!(hook_log(&log).len(), 2, "the hook did not run exactly once");
     for file in ["hello.txt", "src/lib.txt"] {
         assert!(
@@ -1809,7 +1980,7 @@ fn s4a_repair2_post_checkout_hook_that_never_ends_gives_a_warning_in_bounded_tim
         ChildSpec::new(
             "s4a_repair2_post_checkout_hook_that_never_ends_gives_a_warning_in_bounded_time",
         )
-        .env(GIT_LIMIT_VAR, "4000"),
+        .env(GIT_LIMIT_VAR, HANG_LIMIT_MS),
     );
 }
 
@@ -1963,7 +2134,7 @@ fn s4a_repair2_users_branch_called_shipment_gets_a_working_name_or_a_clear_reaso
                 .collect();
             assert_eq!(left, Vec::<String>::new(), "a branch was left behind");
             assert_eq!(recorded_worktrees(&project), vec![canonical(&project)]);
-            assert!(!scratch.worktrees().exists());
+            assert!(!scratch.outer().exists());
         }
     }
     assert_eq!(
@@ -1975,14 +2146,14 @@ fn s4a_repair2_users_branch_called_shipment_gets_a_working_name_or_a_clear_reaso
 
 // --- 9 and 10: a git that never answers ----------------------------------------------------------
 
-/// A create bounded by A1 (4 s: ordinary Git steps share that limit, so a slow machine still has
+/// A create bounded by A1 (6 s: ordinary Git steps share that limit, so a slow machine still has
 /// room), then the next create in the same project must work.
 fn never_answers_scenario(registering: bool) {
     let scratch = Scratch::new();
     let project = if registering {
         make_repo(&scratch)
     } else {
-        project_with_filter(&scratch, "hello.txt", "sleep 15; cat")
+        project_with_filter(&scratch, "hello.txt", "sleep 30; cat")
     };
     let stand_in = registering.then(StandIn::open);
     if let Some(stand_in) = &stand_in {
@@ -1993,7 +2164,7 @@ fn never_answers_scenario(registering: bool) {
 
     let started = Instant::now();
     let result = within(
-        Duration::from_secs(30),
+        Duration::from_secs(60),
         "a create whose git never answers",
         {
             let project = project.clone();
@@ -2011,12 +2182,16 @@ fn never_answers_scenario(registering: bool) {
         );
     }
     assert!(
-        waited < Duration::from_secs(12),
-        "the create took {waited:?} with the limit at 4 s (assumption A1: {GIT_LIMIT_VAR})"
+        waited < Duration::from_secs(25),
+        "the create took {waited:?} with the limit at {HANG_LIMIT_MS} ms (assumption A1: \
+         {GIT_LIMIT_VAR})"
     );
     let error = result
         .expect_err("a git that never answers must end the create with an error")
         .to_string();
+    // Rule A1: the error says Git took too long and whether it was stopped; while filling there is
+    // a record and no index, and that is no reason to say that Git "stopped".
+    assert_took_too_long_wording(&error);
     // Nothing is deleted after a timeout, and the error says what is left.
     assert!(folder.is_dir(), "the folder was removed: {error}");
     assert!(
@@ -2058,7 +2233,7 @@ fn s4a_repair2_git_that_never_answers_while_registering_ends_in_bounded_time_and
             "s4a_repair2_git_that_never_answers_while_registering_ends_in_bounded_time_and_deletes_nothing",
         )
         .stand_in(vec!["reg|worktree|add|instead|hang|||1".to_string()])
-        .env(GIT_LIMIT_VAR, "4000"),
+        .env(GIT_LIMIT_VAR, HANG_LIMIT_MS),
     );
 }
 
@@ -2067,13 +2242,13 @@ fn s4a_repair2_git_that_never_answers_while_filling_ends_in_bounded_time_and_del
     if is_child() {
         return never_answers_scenario(false);
     }
-    // The smudge filter of hello.txt sleeps for 15 seconds, so the add outlasts the 4 s limit. Git
+    // The smudge filter of hello.txt sleeps for 30 seconds, so the add outlasts the limit. Git
     // leaves the record (and no index file) behind when it is stopped.
     run_child(
         ChildSpec::new(
             "s4a_repair2_git_that_never_answers_while_filling_ends_in_bounded_time_and_deletes_nothing",
         )
-        .env(GIT_LIMIT_VAR, "4000"),
+        .env(GIT_LIMIT_VAR, HANG_LIMIT_MS),
     );
 }
 
@@ -2099,7 +2274,7 @@ fn waiting_create_scenario() {
 
     let started = Instant::now();
     let second = within(
-        Duration::from_secs(12),
+        Duration::from_secs(20),
         "a second create that waits for a stuck first one",
         {
             let project = project.clone();
@@ -2150,7 +2325,7 @@ fn s4a_repair2_second_create_that_waits_for_a_stuck_first_gets_a_plain_message_i
             "s4a_repair2_second_create_that_waits_for_a_stuck_first_gets_a_plain_message_in_bounded_time",
         )
         .stand_in(vec!["reg|worktree|add|instead|hang|||1".to_string()])
-        .env(GIT_LIMIT_VAR, "9000")
+        .env(GIT_LIMIT_VAR, "12000")
         .env(LOCK_WAIT_VAR, "500"),
     );
 }
@@ -2358,9 +2533,9 @@ fn s4a_repair2_parent_folder_without_write_permission_is_refused_naming_the_path
         .expect_err("a project whose parent folder cannot be written to is refused")
         .to_string();
     assert!(
-        mentions_path(&error, &scratch.worktrees()),
+        mentions_path(&error, &scratch.outer()),
         "the error does not name the folder that could not be made, {}: {error}",
-        scratch.worktrees().display()
+        scratch.outer().display()
     );
     let lower = error.to_lowercase();
     assert!(
@@ -2613,7 +2788,7 @@ fn s4a_repair3_sparse_checkout_project_is_filled_like_a_plain_add() {
 
 const BRANCH_LOCK: &str = "$PROJECT/.git/refs/heads/shipment/fix-cart-total.lock";
 
-/// The stand-in makes `<project>-worktrees/fix-cart-total` (and, when asked, a file in it, and a
+/// The stand-in makes `$WORKTREES/fix-cart-total` (and, when asked, a file in it, and a
 /// lock that stops the branch from being deleted) right after the branch is claimed.
 fn stranger_folder_scenario(with_file: bool, branch_cannot_be_deleted: bool) {
     let scratch = Scratch::new();
@@ -2874,7 +3049,7 @@ fn s4a_repair3_git_that_cannot_be_started_after_the_claim_names_the_folder_and_t
         .stand_in(vec![
             "gone|branch|shipment/fix-cart-total|after|vanish|||1".to_string(),
         ])
-        .env(GIT_LIMIT_VAR, "4000"),
+        .env(GIT_LIMIT_VAR, HANG_LIMIT_MS),
     );
 }
 
@@ -2891,7 +3066,7 @@ fn record_lookup_scenario(hang: bool) {
     stand_in.arm();
     let started = Instant::now();
     let result = within(
-        Duration::from_secs(40),
+        Duration::from_secs(60),
         "a create whose lookup after the add fails",
         {
             let project = project.clone();
@@ -2909,7 +3084,7 @@ fn record_lookup_scenario(hang: bool) {
     if hang {
         assert!(stand_in.hanging(group), "no git call hung after the add");
         assert!(
-            waited < Duration::from_secs(20),
+            waited < Duration::from_secs(30),
             "the create waited {waited:?} for a lookup that never answers"
         );
     }
@@ -2956,7 +3131,7 @@ fn s4a_repair3_record_lookup_that_fails_after_the_add_says_git_did_not_answer_an
             "s4a_repair3_record_lookup_that_fails_after_the_add_says_git_did_not_answer_and_removes_nothing",
         )
         .stand_in(vec!["late-fail|*||instead|fail|||1000".to_string()])
-        .env(GIT_LIMIT_VAR, "4000"),
+        .env(GIT_LIMIT_VAR, HANG_LIMIT_MS),
     );
 }
 
@@ -2971,7 +3146,7 @@ fn s4a_repair3_record_lookup_that_hangs_after_the_add_says_git_did_not_answer_an
             "s4a_repair3_record_lookup_that_hangs_after_the_add_says_git_did_not_answer_and_removes_nothing",
         )
         .stand_in(vec!["late-hang|*||instead|hang|||1".to_string()])
-        .env(GIT_LIMIT_VAR, "4000"),
+        .env(GIT_LIMIT_VAR, HANG_LIMIT_MS),
     );
 }
 
@@ -3000,4 +3175,1268 @@ fn s4a_repair3_users_branch_below_our_name_makes_the_name_taken_and_the_next_num
         "next to the user's branch shipment/fix/sub",
     );
     assert_users_branch_untouched(&project, "shipment/fix/sub", &commit);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fourth round of M0-P3 (design-worktree-create-4: true messages; design-worktree-folder: the
+// worktree folder is `<parent>/shipment-worktrees/<project>/<task>`). What the user reads is
+// asserted as a sentence, not as a word somewhere in the text.
+// ---------------------------------------------------------------------------------------------
+
+/// Slow-machine room for the tests that make Git hang: every Git step that changes something
+/// shares this limit (assumption A1 variable), so an ordinary step has plenty of time.
+const HANG_LIMIT_MS: &str = "6000";
+
+fn make_link(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("could not make a symbolic link");
+    #[cfg(windows)]
+    {
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("cmd must be available to make a junction");
+        assert!(
+            made.status.success(),
+            "mklink /J failed: {}{}",
+            String::from_utf8_lossy(&made.stdout),
+            String::from_utf8_lossy(&made.stderr)
+        );
+    }
+}
+
+/// The warning of a failed or stopped post-checkout hook (rules A2 and A3): it names the hook, does
+/// not claim that the worktree is ready, says the project's files are in place and that what
+/// the hook sets up may be missing or incomplete.
+fn assert_hook_warning_is_honest(warning: &str) {
+    let lower = warning.to_lowercase();
+    assert!(
+        lower.contains("post-checkout"),
+        "the warning does not name the hook: {warning}"
+    );
+    assert!(
+        !lower.contains("worktree is ready"),
+        "the warning says the worktree is ready although the hook did not finish well: {warning}"
+    );
+    assert!(
+        lower.contains("files")
+            && ["in place", "checked out", "are there"]
+                .iter()
+                .any(|phrase| lower.contains(phrase)),
+        "the warning does not say that the project's files are in place: {warning}"
+    );
+    assert!(
+        lower.contains("missing") || lower.contains("incomplete"),
+        "the warning does not say that what the hook sets up may be missing or incomplete: \
+         {warning}"
+    );
+}
+
+/// What a plain `git worktree add` shows before and after the hook; never the reason of a hook.
+fn assert_not_gits_progress_line(warning: &str) {
+    for progress in ["Preparing worktree", "HEAD is now at"] {
+        assert!(
+            !warning.contains(progress),
+            "the warning gives Git's own progress line ({progress}) as the reason: {warning}"
+        );
+    }
+}
+
+/// Rule A1: the wording of a timeout while Git makes the worktree.
+fn assert_took_too_long_wording(error: &str) {
+    let lower = error.to_lowercase();
+    assert!(
+        lower.contains("took too long to make the worktree"),
+        "the error does not say that Git took too long to make the worktree: {error}"
+    );
+    assert!(
+        lower.contains("was stopped") || lower.contains("could not confirm that it ended"),
+        "the error does not say whether Git was stopped: {error}"
+    );
+    assert!(
+        !lower.contains("stopped before it filled"),
+        "the error says Git 'stopped' although Shipment stopped it: {error}"
+    );
+}
+
+// --- A1: a failure with a record but no index gives Git's own reason -------------------------------
+
+/// The stand-in registers the worktree on our branch without filling it (so there is a record and
+/// no index file) and then fails with Git's own reason.
+fn half_filled_scenario() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    let stand_in = StandIn::open();
+    stand_in.tell(&scratch, &project);
+    let folder = scratch.worktrees().join("fix-cart-total");
+    let branch = "shipment/fix-cart-total";
+
+    stand_in.arm();
+    let result = create(&project, "Fix cart total");
+    stand_in.disarm();
+
+    assert_eq!(
+        stand_in.fired("half"),
+        1,
+        "the add was never replaced, so nothing was tested. Git calls made:\n{}",
+        stand_in.calls()
+    );
+    let error = result
+        .expect_err("a failed add must end the create with an error")
+        .to_string();
+    assert!(
+        error.contains("disk full while writing the index"),
+        "the error does not give Git's own reason: {error}"
+    );
+    assert!(
+        !error.to_lowercase().contains("took too long"),
+        "the error says Git took too long, but it failed at once: {error}"
+    );
+    assert_names_folder_and_branch(&error, &folder, branch);
+    assert!(
+        error.to_lowercase().contains("record"),
+        "the error does not name the worktree record that is left: {error}"
+    );
+    assert!(folder.is_dir(), "the folder was removed: {error}");
+    assert!(
+        has_branch(&project, branch),
+        "the branch was removed: {error}"
+    );
+    assert!(
+        recorded_worktrees(&project).contains(&canonical(&folder)),
+        "the worktree record was removed: {error}"
+    );
+}
+
+#[test]
+fn s4a_round4_a1_failure_with_a_record_but_no_index_gives_gits_own_reason_and_removes_nothing() {
+    if is_child() {
+        return half_filled_scenario();
+    }
+    run_child(
+        ChildSpec::new(
+            "s4a_round4_a1_failure_with_a_record_but_no_index_gives_gits_own_reason_and_removes_nothing",
+        )
+        .stand_in(vec![
+            "half|worktree|add|instead|half-add|fatal: disk full while writing the index||1"
+                .to_string(),
+        ]),
+    );
+}
+
+// --- A2 and A3: what the user reads when the project's hook fails --------------------------------
+
+#[test]
+fn s4a_round4_a2_failing_hook_warning_gives_the_hooks_last_line_not_gits_progress_line() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    let log = scratch.base.join("hook.log");
+    // Several lines, some on stderr and the last one on stdout (Git shows both on its stderr),
+    // blank lines in between and at the end.
+    install_post_checkout(
+        &project,
+        &log,
+        "echo 'checking 12 files' >&2\necho 'warning: slow disk' >&2\necho >&2\n\
+         echo 'lint failed: 3 problems in src/lib.txt'\necho\necho >&2\nexit 1",
+    );
+
+    let made = create(&project, "Fix cart total").expect("a failing hook must not fail the create");
+
+    let warning = made
+        .warning
+        .clone()
+        .expect("a failing hook gives a warning");
+    assert!(
+        warning.contains("lint failed: 3 problems in src/lib.txt"),
+        "the warning does not give the hook's own last non-empty line: {warning}"
+    );
+    assert!(
+        !warning.contains("checking 12 files"),
+        "the warning gives the hook's first line, not its last: {warning}"
+    );
+    assert_not_gits_progress_line(&warning);
+    assert_hook_warning_is_honest(&warning);
+    assert!(
+        !warning.to_lowercase().contains("index.lock"),
+        "the warning talks about a lock that does not exist: {warning}"
+    );
+    assert_working_worktree(&project, &made, "after a hook that failed with a message");
+}
+
+#[test]
+fn s4a_round4_a2_silent_failing_hook_warning_gives_the_exit_status() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    let log = scratch.base.join("hook.log");
+    install_post_checkout(&project, &log, "exit 1");
+
+    let made = create(&project, "Fix cart total").expect("a failing hook must not fail the create");
+
+    let warning = made
+        .warning
+        .clone()
+        .expect("a failing hook gives a warning");
+    let lower = warning.to_lowercase();
+    assert!(
+        lower.contains("exit code: 1") || lower.contains("exit status: 1"),
+        "a hook that printed nothing must show its exit status (Rust says 'exit code: 1' on \
+         Windows and 'exit status: 1' elsewhere): {warning}"
+    );
+    assert_not_gits_progress_line(&warning);
+    assert_hook_warning_is_honest(&warning);
+    assert!(
+        !lower.contains("index.lock"),
+        "the warning talks about a lock that does not exist: {warning}"
+    );
+}
+
+/// The hook makes `index.lock` in its own worktree's Git folder and then fails or never ends.
+fn index_lock_scenario(hangs: bool) {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    let log = scratch.base.join("hook.log");
+    let ending = if hangs { "sleep 30\nexit 1" } else { "exit 1" };
+    install_post_checkout(
+        &project,
+        &log,
+        &format!("d=$(git rev-parse --absolute-git-dir)\n: > \"$d/index.lock\"\n{ending}"),
+    );
+
+    let started = Instant::now();
+    let result = within(
+        Duration::from_secs(60),
+        "a create whose hook leaves a lock",
+        {
+            let project = project.clone();
+            move || create(&project, "Fix cart total")
+        },
+    );
+    let waited = started.elapsed();
+
+    if hangs {
+        assert!(
+            waited < Duration::from_secs(25),
+            "the create waited {waited:?} for a hook that takes 30 s, with the limit at \
+             {HANG_LIMIT_MS} ms"
+        );
+    }
+    let made = result.expect("a hook that fails or is stopped must not fail the create");
+    let warning = made.warning.clone().expect("a failed hook gives a warning");
+    let lower = warning.to_lowercase();
+    assert_hook_warning_is_honest(&warning);
+    assert!(
+        lower.contains("index.lock"),
+        "the warning does not name the index.lock the hook left: {warning}"
+    );
+    assert!(
+        lower.contains("fail") && lower.contains("until"),
+        "the warning does not say that Git commands in the folder will fail until the lock is \
+         gone: {warning}"
+    );
+    let git_dir = PathBuf::from(git(
+        Path::new(&made.path),
+        &["rev-parse", "--absolute-git-dir"],
+    ));
+    assert!(
+        git_dir.join("index.lock").is_file(),
+        "Shipment deleted the lock the hook made: {warning}"
+    );
+    assert!(
+        Path::new(&made.path).join("hello.txt").is_file(),
+        "the project's files are not in the worktree"
+    );
+}
+
+#[test]
+fn s4a_round4_a3_hook_that_leaves_index_lock_and_fails_names_the_lock_and_leaves_it() {
+    index_lock_scenario(false);
+}
+
+#[test]
+fn s4a_round4_a3_hook_that_leaves_index_lock_and_never_ends_names_the_lock_and_leaves_it() {
+    if is_child() {
+        return index_lock_scenario(true);
+    }
+    run_child(
+        ChildSpec::new(
+            "s4a_round4_a3_hook_that_leaves_index_lock_and_never_ends_names_the_lock_and_leaves_it",
+        )
+        .env(GIT_LIMIT_VAR, HANG_LIMIT_MS),
+    );
+}
+
+// --- A4: dubious ownership and the language of Shipment's own lookups ----------------------------
+
+/// Real Git is told that another user owns every project (`GIT_TEST_ASSUME_DIFFERENT_OWNER`). It is
+/// set only in the child process, after the project is made.
+fn dubious_scenario() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    std::env::set_var("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+    let probe = Command::new("git")
+        .arg("-C")
+        .arg(&project)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .unwrap();
+    assert!(
+        !probe.status.success()
+            && String::from_utf8_lossy(&probe.stderr).contains("dubious ownership"),
+        "GIT_TEST_ASSUME_DIFFERENT_OWNER=1 does not make this Git report dubious ownership, so \
+         nothing can be tested: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+
+    let result = create(&project, "Fix cart total");
+    std::env::remove_var("GIT_TEST_ASSUME_DIFFERENT_OWNER");
+
+    let error = result
+        .expect_err("a project that another user owns is refused")
+        .to_string();
+    assert!(
+        error.contains("dubious ownership"),
+        "the error does not give Git's own line about dubious ownership: {error}"
+    );
+    assert!(
+        error.contains("git config --global --add safe.directory"),
+        "the error does not show the command that Git suggests (the user needs it): {error}"
+    );
+    assert!(
+        error.contains("To add an exception for this directory"),
+        "the error is not Git's full help: {error}"
+    );
+    assert!(
+        !scratch.outer().exists(),
+        "a worktrees folder was made for a project that was refused"
+    );
+    assert_eq!(listed_branches(&project), Vec::<String>::new());
+}
+
+#[test]
+fn s4a_round4_a4_dubious_ownership_shows_gits_full_help_with_the_safe_directory_command() {
+    if is_child() {
+        return dubious_scenario();
+    }
+    run_child(ChildSpec::new(
+        "s4a_round4_a4_dubious_ownership_shows_gits_full_help_with_the_safe_directory_command",
+    ));
+}
+
+/// A lookup fails with several lines whose first one is Git's own `fatal:` line.
+fn lookup_error_scenario() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    let stand_in = StandIn::open();
+    stand_in.tell(&scratch, &project);
+
+    stand_in.arm();
+    let result = create(&project, "Fix cart total");
+    stand_in.disarm();
+
+    assert!(
+        stand_in.fired("lookup") >= 1,
+        "the branch list was never asked for, so nothing was tested. Git calls made:\n{}",
+        stand_in.calls()
+    );
+    let error = result
+        .expect_err("a branch list that cannot be read ends the create")
+        .to_string();
+    assert!(
+        error.contains("fatal: could not read the list of branches"),
+        "the error does not keep Git's own fatal line: {error}"
+    );
+    assert!(!scratch.outer().exists());
+    assert_eq!(listed_branches(&project), Vec::<String>::new());
+}
+
+#[test]
+fn s4a_round4_a4_error_from_a_lookup_keeps_gits_own_fatal_line_when_it_is_the_first() {
+    if is_child() {
+        return lookup_error_scenario();
+    }
+    run_child(
+        ChildSpec::new(
+            "s4a_round4_a4_error_from_a_lookup_keeps_gits_own_fatal_line_when_it_is_the_first",
+        )
+        .stand_in(vec![
+            "lookup|for-each-ref||instead|refuse|fatal: could not read the list of branches\\nhint: try again later\\nplease check the disk||1000"
+                .to_string(),
+        ]),
+    );
+}
+
+/// The language variable of every Git call a create makes, from the stand-in's log: `LC_ALL=C`
+/// for the lookups; the calls that change something (and may start a hook or filter) see what
+/// the process that started the create had.
+fn lc_all_scenario(parent: Option<&str>) {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    let stand_in = StandIn::open();
+    stand_in.tell(&scratch, &project);
+    stand_in.forget_calls();
+
+    let made = create(&project, "Fix cart total").expect("create must succeed");
+    let calls = stand_in.lc_all_calls();
+
+    let expected = parent.unwrap_or("<unset>");
+    let (mut lookups, mut adds, mut claims) = (0, 0, 0);
+    for (value, args) in &calls {
+        let words: Vec<&str> = args.split(' ').collect();
+        let mut at = 0;
+        while at < words.len() {
+            match words[at] {
+                "-c" | "-C" => at += 2,
+                word if word.starts_with('-') => at += 1,
+                _ => break,
+            }
+        }
+        let sub = words.get(at).copied().unwrap_or("");
+        let next = words.get(at + 1).copied().unwrap_or("");
+        match (sub, next) {
+            ("worktree", "add") => {
+                adds += 1;
+                assert_eq!(
+                    value, expected,
+                    "`git worktree add` (it starts the project's hook and filters) got another \
+                     LC_ALL than the process had: {args}"
+                );
+            }
+            ("branch", _) | ("update-ref", _) => {
+                claims += 1;
+                assert_eq!(
+                    value, expected,
+                    "a call that changes a reference (and may start the reference-transaction \
+                     hook) got another LC_ALL than the process had: {args}"
+                );
+            }
+            _ => {
+                lookups += 1;
+                assert_eq!(
+                    value, "C",
+                    "a lookup of Shipment's own did not run with LC_ALL=C: {args}"
+                );
+            }
+        }
+    }
+    assert_eq!(adds, 1, "calls: {calls:?}");
+    assert!(claims >= 1, "calls: {calls:?}");
+    assert!(lookups >= 3, "calls: {calls:?}");
+    assert!(Path::new(&made.path).join("hello.txt").is_file());
+}
+
+#[test]
+fn s4a_round4_a4_lookups_run_with_lc_all_c_and_the_add_keeps_a_different_value_of_the_parent() {
+    if is_child() {
+        return lc_all_scenario(Some("de_DE.UTF-8"));
+    }
+    run_child(
+        ChildSpec::new(
+            "s4a_round4_a4_lookups_run_with_lc_all_c_and_the_add_keeps_a_different_value_of_the_parent",
+        )
+        .stand_in(Vec::new())
+        .env("LC_ALL", "de_DE.UTF-8"),
+    );
+}
+
+#[test]
+fn s4a_round4_a4_lookups_run_with_lc_all_c_and_the_add_stays_without_it_when_the_parent_has_none() {
+    if is_child() {
+        return lc_all_scenario(None);
+    }
+    run_child(
+        ChildSpec::new(
+            "s4a_round4_a4_lookups_run_with_lc_all_c_and_the_add_stays_without_it_when_the_parent_has_none",
+        )
+        .stand_in(Vec::new())
+        .remove_env("LC_ALL"),
+    );
+}
+
+// --- A5: undo never removes a link --------------------------------------------------------------
+
+/// The add fails after the stand-in replaced our empty folder by a link to a folder that has a
+/// file of its own. Undo must leave the link in place and say so.
+fn link_in_place_of_the_folder_scenario() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    let target = scratch.base.join("proj-target");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("marker.txt"), "theirs").unwrap();
+    let stand_in = StandIn::open();
+    stand_in.tell(&scratch, &project);
+
+    stand_in.arm();
+    let result = create(&project, "Fix cart total");
+    stand_in.disarm();
+
+    assert_eq!(
+        stand_in.fired("link"),
+        1,
+        "the folder was never replaced by a link, so nothing was tested. Git calls made:\n{}",
+        stand_in.calls()
+    );
+    let error = result
+        .expect_err("a failed add ends the create with an error")
+        .to_string();
+    let linked = PathBuf::from(read_trimmed(&stand_in.dir.join("linked")));
+    assert!(!linked.as_os_str().is_empty(), "the stand-in made no link");
+    assert!(
+        target.join("marker.txt").is_file(),
+        "the file in the folder the link points to was deleted: {error}"
+    );
+    assert!(
+        linked.join("marker.txt").is_file(),
+        "the link that took the place of our folder was removed: {error}"
+    );
+    assert!(
+        mentions_path(&error, &linked),
+        "the link is left in place but the error does not name it ({}): {error}",
+        linked.display()
+    );
+}
+
+#[test]
+fn s4a_round4_a5_undo_leaves_a_link_that_took_the_place_of_our_folder_and_names_it() {
+    if is_child() {
+        return link_in_place_of_the_folder_scenario();
+    }
+    run_child(
+        ChildSpec::new(
+            "s4a_round4_a5_undo_leaves_a_link_that_took_the_place_of_our_folder_and_names_it",
+        )
+        .stand_in(vec![
+            "link|worktree|add|instead|link-fail|$PROJECT-target||1".to_string(),
+        ]),
+    );
+}
+
+// --- A6: an error after an abandoned try names what that try left --------------------------------
+
+/// A stranger makes our folder after the claim, and the branch of that abandoned try cannot be
+/// deleted (a lock), so the create goes on as `fix-cart-total-2`. Then the second try fails.
+fn abandoned_try_scenario(second_fails_at_the_claim: bool) {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    let stand_in = StandIn::open();
+    stand_in.tell(&scratch, &project);
+    let theirs = scratch.worktrees().join("fix-cart-total");
+
+    stand_in.arm();
+    let result = create(&project, "Fix cart total");
+    stand_in.disarm();
+
+    assert_eq!(
+        stand_in.fired("stranger"),
+        1,
+        "the first try was never abandoned, so nothing was tested. Git calls made:\n{}",
+        stand_in.calls()
+    );
+    assert_eq!(
+        stand_in.fired("second"),
+        1,
+        "the second try never failed, so nothing was tested. Git calls made:\n{}",
+        stand_in.calls()
+    );
+    let error = result
+        .expect_err("the second try fails, so the create ends with an error")
+        .to_string();
+    assert!(theirs.is_dir(), "their folder was removed");
+    assert!(
+        has_branch(&project, "shipment/fix-cart-total"),
+        "the branch that could not be deleted is gone"
+    );
+    assert!(
+        names_branch(&error, "shipment/fix-cart-total"),
+        "the first try left the branch shipment/fix-cart-total in place, but the error of the \
+         second try does not name it (second try failed at the {}): {error}",
+        if second_fails_at_the_claim {
+            "claim"
+        } else {
+            "add"
+        }
+    );
+}
+
+#[test]
+fn s4a_round4_a6_claim_that_fails_after_an_abandoned_try_names_what_that_try_left() {
+    if is_child() {
+        return abandoned_try_scenario(true);
+    }
+    run_child(
+        ChildSpec::new(
+            "s4a_round4_a6_claim_that_fails_after_an_abandoned_try_names_what_that_try_left",
+        )
+        .stand_in(vec![
+            "stranger|branch|shipment/fix-cart-total|after|mkdir|$WORKTREES/fix-cart-total||1"
+                .to_string(),
+            format!("lock|branch|shipment/fix-cart-total|after|write|{BRANCH_LOCK}|locked|1"),
+            "second|branch|shipment/fix-cart-total-2|instead|fail|||1".to_string(),
+        ]),
+    );
+}
+
+#[test]
+fn s4a_round4_a6_add_that_fails_after_an_abandoned_try_names_what_that_try_left() {
+    if is_child() {
+        return abandoned_try_scenario(false);
+    }
+    run_child(
+        ChildSpec::new(
+            "s4a_round4_a6_add_that_fails_after_an_abandoned_try_names_what_that_try_left",
+        )
+        .stand_in(vec![
+            "stranger|branch|shipment/fix-cart-total|after|mkdir|$WORKTREES/fix-cart-total||1"
+                .to_string(),
+            format!("lock|branch|shipment/fix-cart-total|after|write|{BRANCH_LOCK}|locked|1"),
+            "second|worktree|add|instead|fail|||1".to_string(),
+        ]),
+    );
+}
+
+// --- A7: a `.git` that is a link, a cwd that is not absolute --------------------------------------
+
+#[test]
+fn s4a_round4_a7_dot_git_that_is_a_link_is_refused_with_a_full_sentence() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    let real = scratch.base.join("real-git");
+    fs::rename(project.join(".git"), &real).unwrap();
+    make_link(&project.join(".git"), &real);
+    assert_eq!(
+        git(&project, &["rev-parse", "--is-inside-work-tree"]),
+        "true",
+        "Git does not see the project through the link, so the scenario is not the one intended"
+    );
+
+    let error = create(&project, "Fix cart total")
+        .expect_err("a project whose .git is a link is refused")
+        .to_string();
+
+    let lower = error.to_lowercase();
+    assert!(
+        lower.contains(".git")
+            && ["link", "junction", "symbolic"]
+                .iter()
+                .any(|word| lower.contains(word)),
+        "the refusal does not say that .git is a link: {error}"
+    );
+    assert!(
+        !error.contains("()") && !error.contains("( )"),
+        "the refusal has empty brackets where a reason should be: {error}"
+    );
+    assert!(
+        error.trim_end().ends_with(|c: char| c != ',' && c != ':'),
+        "the refusal is not a finished sentence: {error}"
+    );
+    assert!(!scratch.outer().exists(), "a worktrees folder was made");
+    assert_eq!(listed_branches(&project), Vec::<String>::new());
+}
+
+/// Runs in a child process whose current folder is the scratch area, so that `proj` is a path
+/// that would work if it were taken relative to that folder.
+fn relative_cwd_scenario() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    let stand_in = StandIn::open();
+    stand_in.tell(&scratch, &project);
+    stand_in.forget_calls();
+    let here = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&scratch.base).unwrap();
+    let base_name = scratch
+        .base
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let mut errors = Vec::new();
+    for cwd in [
+        "proj".to_string(),
+        "./proj/src".to_string(),
+        format!("../{base_name}/proj"),
+    ] {
+        errors.push((cwd.clone(), create(Path::new(&cwd), "Fix cart total")));
+    }
+    std::env::set_current_dir(here).unwrap();
+
+    let calls = stand_in.git_calls();
+    for (cwd, result) in errors {
+        let error = result
+            .expect_err("a cwd that is not an absolute path is refused")
+            .to_string();
+        assert!(
+            error.to_lowercase().contains("absolute"),
+            "the refusal of {cwd:?} does not say that the folder must be an absolute path: {error}"
+        );
+    }
+    assert_eq!(
+        calls, "",
+        "Git was asked something before the relative folder was refused:\n{calls}"
+    );
+    assert!(!scratch.outer().exists(), "a worktrees folder was made");
+    assert_eq!(listed_branches(&project), Vec::<String>::new());
+    assert_eq!(recorded_worktrees(&project), vec![canonical(&project)]);
+}
+
+#[test]
+fn s4a_round4_a7_cwd_that_is_not_absolute_is_refused_before_anything_is_asked_or_made() {
+    if is_child() {
+        return relative_cwd_scenario();
+    }
+    run_child(
+        ChildSpec::new(
+            "s4a_round4_a7_cwd_that_is_not_absolute_is_refused_before_anything_is_asked_or_made",
+        )
+        .stand_in(Vec::new()),
+    );
+}
+
+// --- A8: the test variable still limits every changing Git call ------------------------------------
+//
+// The 15 minutes for `git worktree add` (and the 5 for the other calls) cannot be tested in any
+// reasonable time. What can be tested is that the variable still shortens the claim of the branch,
+// the call that must keep a limit of its own next to the longer one for the add.
+
+fn claim_that_never_answers_scenario() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    let stand_in = StandIn::open();
+    stand_in.tell(&scratch, &project);
+
+    stand_in.arm();
+    let started = Instant::now();
+    let result = within(
+        Duration::from_secs(40),
+        "a create whose claim never ends",
+        {
+            let project = project.clone();
+            move || create(&project, "Fix cart total")
+        },
+    );
+    let waited = started.elapsed();
+    stand_in.disarm();
+
+    assert!(
+        stand_in.hanging("claim"),
+        "the claim of the branch never hung, so nothing was tested. Git calls made:\n{}",
+        stand_in.calls()
+    );
+    assert!(
+        waited < Duration::from_secs(25),
+        "the create waited {waited:?} for a claim that never ends, with the limit at \
+         {HANG_LIMIT_MS} ms ({GIT_LIMIT_VAR})"
+    );
+    let error = result
+        .expect_err("a claim that never ends is an error")
+        .to_string();
+    assert!(
+        error.contains("took too long to make the branch"),
+        "the error does not say that Git took too long to make the branch: {error}"
+    );
+    assert_nothing_left(&scratch, &project);
+}
+
+#[test]
+fn s4a_round4_a8_test_variable_still_limits_the_claim_of_the_branch() {
+    if is_child() {
+        return claim_that_never_answers_scenario();
+    }
+    run_child(
+        ChildSpec::new("s4a_round4_a8_test_variable_still_limits_the_claim_of_the_branch")
+            .stand_in(vec![
+                "claim|branch|shipment/fix-cart-total|instead|hang|||1".to_string(),
+            ])
+            .env(GIT_LIMIT_VAR, HANG_LIMIT_MS),
+    );
+}
+
+// --- F1 and F2: where the worktree goes -------------------------------------------------------------
+
+#[test]
+fn s4a_round4_f1_create_from_another_linked_worktree_uses_the_projects_own_folder() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+
+    let first = create(&project, "First task").expect("first create");
+    let second = create(Path::new(&first.path), "Second task")
+        .expect("a create from inside a linked worktree of the project");
+
+    assert!(
+        same_path(&first.path, &scratch.worktrees().join("first-task")),
+        "first: {}",
+        first.path
+    );
+    assert!(
+        same_path(&second.path, &scratch.worktrees().join("second-task")),
+        "the second worktree must be in {} like the first, got {}",
+        scratch.worktrees().display(),
+        second.path
+    );
+    assert_eq!(sorted_names(&scratch.outer()), vec!["proj".to_string()]);
+    assert!(
+        !Path::new(&first.path).join("shipment-worktrees").exists(),
+        "a folder for worktrees was made inside a worktree"
+    );
+    assert_working_worktree(&project, &second, "made from a linked worktree");
+}
+
+#[test]
+fn s4a_round4_f2_two_projects_share_the_outer_folder_and_keep_their_own_subfolders() {
+    let scratch = Scratch::new();
+    let first = make_repo(&scratch);
+    let second = scratch.base.join("Other App");
+    make_repo_at(&second);
+
+    let in_first = create(&first, "Fix cart total").expect("create in the first project");
+    let in_second = create(&second, "Fix cart total").expect("create in the second project");
+
+    assert_eq!(in_first.branch, "shipment/fix-cart-total");
+    assert_eq!(
+        in_second.branch, "shipment/fix-cart-total",
+        "the number must not be added only because another project has the same task"
+    );
+    assert!(
+        same_path(
+            &in_first.path,
+            &scratch.outer().join("proj").join("fix-cart-total")
+        ),
+        "first: {}",
+        in_first.path
+    );
+    assert!(
+        same_path(
+            &in_second.path,
+            &scratch.outer().join("Other App").join("fix-cart-total")
+        ),
+        "second: {}",
+        in_second.path
+    );
+    assert_eq!(
+        sorted_names(&scratch.outer()),
+        vec!["Other App".to_string(), "proj".to_string()]
+    );
+    assert_working_worktree(&first, &in_first, "first project");
+    assert_working_worktree(&second, &in_second, "second project");
+}
+
+// --- F3: a failed create removes what it made and nothing else ---------------------------------------
+
+/// A project whose checkout fails (a required filter that exits 1).
+fn failing_project(scratch: &Scratch) -> PathBuf {
+    project_with_filter(scratch, "hello.txt", "exit 1")
+}
+
+/// The create fails and leaves no branch and no record; afterwards (the filter removed) a create
+/// lands in the folder the design names, which proves that the folders were usable.
+fn failed_create_then_a_good_one(scratch: &Scratch, project: &Path) {
+    let error = create(project, "Fix cart total")
+        .expect_err("a failing checkout is refused")
+        .to_string();
+    assert_eq!(
+        listed_branches(project),
+        Vec::<String>::new(),
+        "a branch was left behind: {error}"
+    );
+    assert_eq!(
+        recorded_worktrees(project),
+        vec![canonical(project)],
+        "a worktree record was left behind: {error}"
+    );
+    assert!(
+        !scratch.worktrees().join("fix-cart-total").exists(),
+        "the task folder was left behind: {error}"
+    );
+}
+
+fn after_failure_a_good_create_lands_in_the_layout(scratch: &Scratch, project: &Path) {
+    git(project, &["config", "--unset", "filter.boom.smudge"]);
+    git(project, &["config", "--unset", "filter.boom.required"]);
+    let made = create(project, "Fix cart total").expect("the create after a failed one");
+    assert!(
+        same_path(&made.path, &scratch.worktrees().join("fix-cart-total")),
+        "the worktree must be in {}, got {}",
+        scratch.worktrees().display(),
+        made.path
+    );
+    assert_working_worktree(project, &made, "the create after a failed one");
+}
+
+#[test]
+fn s4a_round4_f3_failed_create_removes_the_folders_it_made() {
+    let scratch = Scratch::new();
+    let project = failing_project(&scratch);
+
+    failed_create_then_a_good_one(&scratch, &project);
+
+    assert!(
+        !scratch.outer().exists(),
+        "the folder for worktrees that this request made was left behind: {:?}",
+        sorted_names(&scratch.outer())
+    );
+    after_failure_a_good_create_lands_in_the_layout(&scratch, &project);
+}
+
+#[test]
+fn s4a_round4_f3_failed_create_keeps_an_outer_folder_that_was_there_even_when_empty() {
+    let scratch = Scratch::new();
+    let project = failing_project(&scratch);
+    fs::create_dir_all(scratch.outer()).unwrap();
+
+    failed_create_then_a_good_one(&scratch, &project);
+
+    assert!(
+        scratch.outer().is_dir(),
+        "the outer folder that was there is gone"
+    );
+    assert_eq!(
+        sorted_names(&scratch.outer()),
+        Vec::<String>::new(),
+        "the project's folder, made by this request, was left behind"
+    );
+    after_failure_a_good_create_lands_in_the_layout(&scratch, &project);
+}
+
+#[test]
+fn s4a_round4_f3_failed_create_keeps_both_folders_when_both_were_there_even_when_empty() {
+    let scratch = Scratch::new();
+    let project = failing_project(&scratch);
+    fs::create_dir_all(scratch.worktrees()).unwrap();
+
+    failed_create_then_a_good_one(&scratch, &project);
+
+    assert!(
+        scratch.worktrees().is_dir(),
+        "the project's folder that was there is gone"
+    );
+    assert_eq!(sorted_names(&scratch.worktrees()), Vec::<String>::new());
+    after_failure_a_good_create_lands_in_the_layout(&scratch, &project);
+}
+
+#[test]
+fn s4a_round4_f3_failed_create_leaves_other_projects_in_the_outer_folder_alone() {
+    let scratch = Scratch::new();
+    let project = failing_project(&scratch);
+    let others = scratch.outer().join("other-project");
+    fs::create_dir_all(&others).unwrap();
+    fs::write(others.join("keep.txt"), "not ours\n").unwrap();
+
+    failed_create_then_a_good_one(&scratch, &project);
+
+    assert_eq!(read_trimmed(&others.join("keep.txt")), "not ours");
+    assert_eq!(
+        sorted_names(&scratch.outer()),
+        vec!["other-project".to_string()],
+        "the project's folder, made by this request, was left behind"
+    );
+    after_failure_a_good_create_lands_in_the_layout(&scratch, &project);
+}
+
+#[test]
+fn s4a_round4_f3_failed_create_keeps_what_else_is_in_the_projects_folder() {
+    let scratch = Scratch::new();
+    let project = failing_project(&scratch);
+    fs::create_dir_all(scratch.worktrees()).unwrap();
+    fs::write(scratch.worktrees().join("keep.txt"), "not ours\n").unwrap();
+
+    failed_create_then_a_good_one(&scratch, &project);
+
+    assert_eq!(
+        read_trimmed(&scratch.worktrees().join("keep.txt")),
+        "not ours"
+    );
+    assert_eq!(
+        sorted_names(&scratch.worktrees()),
+        vec!["keep.txt".to_string()]
+    );
+    after_failure_a_good_create_lands_in_the_layout(&scratch, &project);
+}
+
+/// Somebody puts a file into the project's folder (made by this request) just before the add,
+/// which fails. The folder is not empty any more, so it stays, and so does `shipment-worktrees`.
+fn stray_file_scenario() {
+    let scratch = Scratch::new();
+    let project = failing_project(&scratch);
+    let stand_in = StandIn::open();
+    stand_in.tell(&scratch, &project);
+
+    stand_in.arm();
+    let result = create(&project, "Fix cart total");
+    stand_in.disarm();
+
+    assert_eq!(
+        stand_in.fired("stray"),
+        1,
+        "the file was never put into the folder, so nothing was tested. Git calls made:\n{}",
+        stand_in.calls()
+    );
+    let error = result
+        .expect_err("a failing checkout is refused")
+        .to_string();
+    let added = stand_in
+        .git_calls()
+        .lines()
+        .find(|line| line.contains("worktree add"))
+        .unwrap_or_default()
+        .replace('\\', "/")
+        .to_lowercase();
+    assert!(
+        added.contains("/shipment-worktrees/proj/fix-cart-total"),
+        "the worktree was not added in the projects own folder: {added}"
+    );
+    assert_eq!(
+        read_trimmed(&scratch.worktrees().join("stray.txt")),
+        "stray",
+        "a file somebody put into the project's folder was deleted: {error}"
+    );
+    assert_eq!(
+        sorted_names(&scratch.worktrees()),
+        vec!["stray.txt".to_string()],
+        "the folder holds something else than the stranger's file: {error}"
+    );
+    assert_eq!(listed_branches(&project), Vec::<String>::new());
+    assert_eq!(recorded_worktrees(&project), vec![canonical(&project)]);
+}
+
+#[test]
+fn s4a_round4_f3_failed_create_keeps_a_project_folder_that_is_not_empty_any_more() {
+    if is_child() {
+        return stray_file_scenario();
+    }
+    run_child(
+        ChildSpec::new(
+            "s4a_round4_f3_failed_create_keeps_a_project_folder_that_is_not_empty_any_more",
+        )
+        .stand_in(vec![
+            "stray|worktree|add|before|write|$WORKTREES/stray.txt|stray|1".to_string(),
+        ]),
+    );
+}
+
+// --- F4: the outer folder may vanish between two steps ------------------------------------------------
+//
+// The outer folder is shared by projects with different locks, so a failed create of another
+// project may remove it (when it is empty) while this create is between two steps. The stand-in
+// removes the empty outer folder right after the branch is claimed, before the folders are made. A
+// race inside the two `create_dir` calls themselves cannot be placed by a stand-in for Git; it is
+// not tested.
+
+fn vanishing_outer_scenario() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    let stand_in = StandIn::open();
+    stand_in.tell(&scratch, &project);
+    fs::create_dir_all(scratch.outer()).unwrap();
+
+    stand_in.arm();
+    let result = create(&project, "Fix cart total");
+    stand_in.disarm();
+
+    assert_eq!(
+        stand_in.fired("vanish"),
+        1,
+        "the outer folder was never removed after the claim, so nothing was tested. Git calls \
+         made:\n{}",
+        stand_in.calls()
+    );
+    let made = result.expect("a folder that vanished between two steps is made again");
+    assert!(
+        same_path(&made.path, &scratch.worktrees().join("fix-cart-total")),
+        "the worktree must be in {}, got {}",
+        scratch.worktrees().display(),
+        made.path
+    );
+    assert_eq!(
+        made.warning, None,
+        "nothing went wrong that needs a warning"
+    );
+    assert_working_worktree(&project, &made, "after the outer folder vanished");
+}
+
+#[test]
+fn s4a_round4_f4_outer_folder_that_vanishes_after_the_claim_is_made_again() {
+    if is_child() {
+        return vanishing_outer_scenario();
+    }
+    run_child(
+        ChildSpec::new("s4a_round4_f4_outer_folder_that_vanishes_after_the_claim_is_made_again")
+            .stand_in(vec![
+                "vanish|branch|shipment/fix-cart-total|after|rmdir|$OUTER||1".to_string(),
+            ]),
+    );
+}
+
+// --- F5: never inside a Git project --------------------------------------------------------------------
+
+/// A refusal that names `folder` and says it is a Git project; nothing was made.
+fn assert_refused_inside_a_project(error: &str, folder: &Path) {
+    assert!(
+        mentions_path(error, folder),
+        "the refusal does not name the folder {}: {error}",
+        folder.display()
+    );
+    let lower = error.to_lowercase();
+    assert!(
+        lower.contains("git project") || lower.contains("repository"),
+        "the refusal does not say that the folder is a Git project: {error}"
+    );
+}
+
+#[test]
+fn s4a_round4_f5_project_whose_own_folder_is_called_shipment_worktrees_is_refused() {
+    let scratch = Scratch::new();
+    let project = scratch.base.join("shipment-worktrees");
+    make_repo_at(&project);
+    let inside = sorted_names(&project);
+    let beside = sorted_names(&scratch.base);
+
+    let error = create(&project, "Fix cart total")
+        .expect_err("worktrees must never be made inside the project")
+        .to_string();
+
+    assert_refused_inside_a_project(&error, &project);
+    assert_eq!(
+        sorted_names(&project),
+        inside,
+        "something was made inside the project"
+    );
+    assert_eq!(
+        sorted_names(&scratch.base),
+        beside,
+        "a folder was made beside the project"
+    );
+    assert_eq!(listed_branches(&project), Vec::<String>::new());
+    assert_eq!(recorded_worktrees(&project), vec![canonical(&project)]);
+}
+
+#[test]
+fn s4a_round4_f5_somebodys_git_project_at_shipment_worktrees_slash_name_is_refused() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    let theirs = scratch.worktrees();
+    make_repo_at(&theirs);
+    let inside = sorted_names(&theirs);
+    let their_branches = git(&theirs, &["branch", "--format=%(refname:short)"]);
+
+    let error = create(&project, "Fix cart total")
+        .expect_err("worktrees must never be made inside somebody's project")
+        .to_string();
+
+    assert_refused_inside_a_project(&error, &theirs);
+    assert_eq!(
+        sorted_names(&theirs),
+        inside,
+        "something was made inside their project"
+    );
+    assert_eq!(
+        git(&theirs, &["branch", "--format=%(refname:short)"]),
+        their_branches,
+        "their project got a branch"
+    );
+    assert_eq!(sorted_names(&scratch.outer()), vec!["proj".to_string()]);
+    assert_eq!(listed_branches(&project), Vec::<String>::new());
+    assert_eq!(recorded_worktrees(&project), vec![canonical(&project)]);
+}
+
+#[test]
+fn s4a_round4_f5_shipment_worktrees_that_is_itself_a_git_project_is_refused() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    git(
+        &scratch.base,
+        &["init", "-q", "-b", "main", "shipment-worktrees"],
+    );
+    let inside = sorted_names(&scratch.outer());
+
+    let error = create(&project, "Fix cart total")
+        .expect_err("worktrees must never be made inside a Git project")
+        .to_string();
+
+    assert_refused_inside_a_project(&error, &scratch.outer());
+    assert_eq!(
+        sorted_names(&scratch.outer()),
+        inside,
+        "something was made in that project"
+    );
+    assert_eq!(listed_branches(&project), Vec::<String>::new());
+    assert_eq!(recorded_worktrees(&project), vec![canonical(&project)]);
+}
+
+#[test]
+fn s4a_round4_f5_shipment_worktrees_with_a_dot_git_file_counts_as_a_git_project() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    fs::create_dir_all(scratch.outer()).unwrap();
+    fs::write(scratch.outer().join(".git"), "gitdir: ../proj/.git\n").unwrap();
+    let inside = sorted_names(&scratch.outer());
+
+    let error = create(&project, "Fix cart total")
+        .expect_err("a folder with a .git file is a Git project")
+        .to_string();
+
+    assert_refused_inside_a_project(&error, &scratch.outer());
+    assert_eq!(
+        sorted_names(&scratch.outer()),
+        inside,
+        "something was made in that folder"
+    );
+    assert_eq!(listed_branches(&project), Vec::<String>::new());
+    assert_eq!(recorded_worktrees(&project), vec![canonical(&project)]);
+}
+
+// --- F6: a file where a folder is needed -----------------------------------------------------------------
+
+fn assert_refused_for_a_file(error: &str, file: &Path) {
+    assert!(
+        mentions_path(error, file),
+        "the refusal does not name the path {}: {error}",
+        file.display()
+    );
+    assert!(
+        error.to_lowercase().contains("file"),
+        "the refusal does not say that the path is a file: {error}"
+    );
+}
+
+#[test]
+fn s4a_round4_f6_shipment_worktrees_that_is_a_file_is_refused_and_left_alone() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    fs::write(scratch.outer(), "I am a file\n").unwrap();
+
+    let error = create(&project, "Fix cart total")
+        .expect_err("a file where the folder for worktrees belongs is refused")
+        .to_string();
+
+    assert_refused_for_a_file(&error, &scratch.outer());
+    assert_eq!(read_trimmed(&scratch.outer()), "I am a file");
+    assert!(scratch.outer().is_file());
+    assert_eq!(
+        listed_branches(&project),
+        Vec::<String>::new(),
+        "a branch stays"
+    );
+    assert_eq!(recorded_worktrees(&project), vec![canonical(&project)]);
+}
+
+#[test]
+fn s4a_round4_f6_project_folder_that_is_a_file_is_refused_and_left_alone() {
+    let scratch = Scratch::new();
+    let project = make_repo(&scratch);
+    fs::create_dir_all(scratch.outer()).unwrap();
+    fs::write(scratch.worktrees(), "I am a file\n").unwrap();
+
+    let error = create(&project, "Fix cart total")
+        .expect_err("a file where the project's folder belongs is refused")
+        .to_string();
+
+    assert_refused_for_a_file(&error, &scratch.worktrees());
+    assert_eq!(read_trimmed(&scratch.worktrees()), "I am a file");
+    assert_eq!(sorted_names(&scratch.outer()), vec!["proj".to_string()]);
+    assert_eq!(
+        listed_branches(&project),
+        Vec::<String>::new(),
+        "a branch stays"
+    );
+    assert_eq!(recorded_worktrees(&project), vec![canonical(&project)]);
 }

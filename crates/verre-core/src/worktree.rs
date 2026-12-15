@@ -747,6 +747,21 @@ mod tests {
         }
     }
 
+    fn make_link(link: &Path, target: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let made = Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "mklink /J failed: {made:?}");
+        }
+    }
+
     fn project(scratch: &Scratch) -> (Repository, String) {
         let project = scratch.0.join("proj");
         fs::create_dir_all(&project).unwrap();
@@ -779,7 +794,7 @@ mod tests {
     async fn undo_removes_only_an_empty_folder_and_an_unmoved_branch() {
         let scratch = Scratch::new();
         let (main, commit) = project(&scratch);
-        let container = scratch.0.join("proj-worktrees");
+        let container = scratch.0.join("shipment-worktrees").join("proj");
         let claim = claimed(&main, &commit, &container);
         fs::write(claim.folder.join("stranger.txt"), "not ours\n").unwrap();
 
@@ -810,7 +825,7 @@ mod tests {
     async fn undo_leaves_a_folder_this_request_did_not_make() {
         let scratch = Scratch::new();
         let (main, commit) = project(&scratch);
-        let container = scratch.0.join("proj-worktrees");
+        let container = scratch.0.join("shipment-worktrees").join("proj");
         let mut claim = claimed(&main, &commit, &container);
         claim.made_folder = false;
 
@@ -828,7 +843,7 @@ mod tests {
     async fn undo_leaves_everything_a_worktree_record_is_on() {
         let scratch = Scratch::new();
         let (main, commit) = project(&scratch);
-        let container = scratch.0.join("proj-worktrees");
+        let container = scratch.0.join("shipment-worktrees").join("proj");
         let claim = claimed(&main, &commit, &container);
         git(
             main.root(),
@@ -847,5 +862,53 @@ mod tests {
         assert_eq!(left.len(), 3, "{left:?}");
         assert!(claim.folder.is_dir());
         assert!(branch_listed(main.root(), "shipment/t"));
+    }
+
+    #[tokio::test]
+    async fn undo_leaves_a_link_that_took_the_place_of_the_folder_and_names_it() {
+        let scratch = Scratch::new();
+        let (main, commit) = project(&scratch);
+        let container = scratch.0.join("shipment-worktrees").join("proj");
+        let claim = claimed(&main, &commit, &container);
+        let target = scratch.0.join("somebody-elses-folder");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("marker.txt"), "theirs\n").unwrap();
+        fs::remove_dir(&claim.folder).unwrap();
+        make_link(&claim.folder, &target);
+
+        let left = claim.undo().await;
+
+        assert_eq!(left, vec![claim.folder_item()], "the link must be named");
+        assert!(
+            claim.folder.join("marker.txt").is_file(),
+            "the link that took the place of the folder was removed"
+        );
+        assert!(target.join("marker.txt").is_file());
+        assert!(!branch_listed(main.root(), "shipment/t"));
+    }
+
+    #[tokio::test]
+    async fn undo_leaves_a_link_that_took_the_place_of_the_container_and_names_it() {
+        let scratch = Scratch::new();
+        let (main, commit) = project(&scratch);
+        let container = scratch.0.join("shipment-worktrees").join("proj");
+        let elsewhere = scratch.0.join("somebody-elses-folder");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::create_dir_all(container.parent().unwrap()).unwrap();
+        make_link(&container, &elsewhere);
+        let claim = claimed(&main, &commit, &container);
+
+        let left = claim.undo().await;
+
+        let shown = container.display().to_string();
+        assert!(
+            left.iter().any(|item| item.contains(&shown)),
+            "the link is left in place but not named: {left:?}"
+        );
+        assert!(
+            container.is_dir() && elsewhere.is_dir(),
+            "the link that took the place of the container was removed"
+        );
+        assert!(!branch_listed(main.root(), "shipment/t"));
     }
 }
